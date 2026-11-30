@@ -21,10 +21,15 @@
 -- CI.  The requests sent are kept in a history: no bodies, no queries, no
 -- secrets.  Import Postman collection... and Import OpenAPI description...
 -- make a .http file of those, and tell what could not go into it.
+--
+-- http-hooks.lua beside the file, once the user has read and trusted it,
+-- runs before each request and after its response (lib/hooks.lua tells
+-- how); a change of it asks again.
 
 local httpfile = require("httpfile")
 local checks = require("checks")
 local importers = require("importers")
+local hooks = require("hooks")
 
 local http = mc.service("http")
 local viewer = mc.service("viewer")
@@ -57,6 +62,8 @@ local warned = {}     -- the files of secrets told to be in git
 local run = nil       -- { queue, file, dir, path, results }: the requests of a file, in turn
 local last_run = nil  -- the run that ended last, for its report in JUnit
 local history_file = nil
+local trust_file = nil  -- the hooks trusted: their hash and directory
+local loaded_hooks = {} -- the hooks loaded, by the hash of their file
 
 ------------------------------------------------------------------------
 
@@ -584,11 +591,70 @@ local function prepare(file, request, dir)
     return nil, string.format("Line %d: %s", rerr.line, rerr.message)
 end
 
+------------------------------------------------------------------------
+-- The hooks beside the file
+
+-- The file of hooks of a directory: { path, real_dir, text, hash }, nil when there is none.
+-- The text is read once: what is hashed is what is shown and what runs.
+local function hooks_file(dir)
+    local info = http:call("file_info", { path = dir .. "/" .. hooks.FILE, root = dir })
+    if info == nil then
+        return nil
+    end
+    local text = read_text(info.real)
+    if text == nil then
+        return nil, "cannot read " .. info.real
+    end
+    local sum, err = http:call("file_hash", { data = text })
+    if sum == nil then
+        return nil, tostring(err)
+    end
+    return { path = info.real, real_dir = info.real:match("^(.*)/[^/]*$"), text = text,
+             hash = sum.sha256 }
+end
+
+local function trusted()
+    return hooks.parse_trust(trust_file ~= nil and read_text(trust_file) or "")
+end
+
+-- The hooks of a directory: nil when it has none; nil and why when they may not run
+local function hooks_of(dir)
+    local f, err = hooks_file(dir)
+    if f == nil then
+        return nil, err
+    end
+    if trusted()[f.real_dir] ~= f.hash then
+        return nil, f.path .. " is not trusted, or has changed since:\n"
+            .. "read it, then Command > Trust HTTP hooks...; nothing of it runs before"
+    end
+    if loaded_hooks[f.hash] == nil then
+        local h, lerr = hooks.load(f.text, f.path)
+        if h == nil then
+            return nil, lerr
+        end
+        loaded_hooks[f.hash] = h
+    end
+    return loaded_hooks[f.hash]
+end
+
 -- Start a request; the table that waits for its end, or nil and the message
 local function start(file, request, dir, path)
     local spec, display = prepare(file, request, dir)
     if spec == nil then
         return nil, display
+    end
+    local h, herr = hooks_of(dir)
+    if herr ~= nil then
+        return nil, herr
+    end
+    local ctx = { name = request.name, line = request.line }
+    local url = spec.url
+    local ok, perr = hooks.pre(h, spec, ctx)
+    if not ok then
+        return nil, string.format("Line %d: %s", request.line, perr)
+    end
+    if spec.url ~= url then
+        display = { url = without_query(spec.url) .. "  (by the pre hook)" }
     end
     local token, serr = open_session()
     if token == nil then
@@ -601,7 +667,7 @@ local function start(file, request, dir, path)
     end
     return {
         id = r.id, label = request.method .. " " .. display.url, dir = dir,
-        request = request, path = path, display = display,
+        request = request, path = path, display = display, hooks = h, ctx = ctx,
     }
 end
 
@@ -741,7 +807,16 @@ http:on("finished", function(args)
     if result.state ~= "cancelled" and (result.status or 0) > 0 then
         body, body_err = read_body(done.id, result.body_size)
     end
-    local verdicts = judge(done.request, result, body)
+    -- the post hook, then the checks of the file
+    local verdicts = {}
+    if done.hooks ~= nil and result.state == "complete" then
+        verdicts = hooks.post(done.hooks, { status = result.status, headers = result.headers,
+                                            body = body, ms = result.total_ms or 0 },
+                              done.ctx, function(name, value) given[name] = value end)
+    end
+    for _, v in ipairs(judge(done.request, result, body)) do
+        verdicts[#verdicts + 1] = v
+    end
     history_add({ os.date("%Y-%m-%d %H:%M:%S"),
         result.state == "complete" and tostring(result.status) or result.state,
         tostring(math.floor((result.total_ms or 0) + 0.5)) .. "ms",
@@ -786,6 +861,7 @@ end)
 mc.on("startup", function(ev)
     if ev.data_dir ~= nil then
         history_file = ev.data_dir .. "/rest-history"
+        trust_file = ev.data_dir .. "/rest-trust"
     end
 end)
 
@@ -1003,6 +1079,50 @@ local function save_junit(editor)
         return
     end
     mc.ui.status(TITLE .. ": the report is in " .. target)
+end
+
+-- The hooks of the directory of the file shown, and trusted when the user says so
+local function trust_hooks(editor)
+    local dir = dir_of(editor ~= nil and editor:path() or nil)
+    local f, err = hooks_file(dir)
+    if f == nil then
+        mc.ui.message(TITLE, err or ("No " .. hooks.FILE .. " beside the file"))
+        return
+    end
+    if trust_file == nil then
+        mc.ui.message(TITLE, "No place to keep what is trusted")
+        return
+    end
+    local text = f.text
+    viewer:call("open", { title = f.path, text = text, place = "right", size = 50, focus = false })
+    local all = trusted()
+    local was = all[f.real_dir] == f.hash
+    local r = mc.ui.dialog {
+        title = "Trust HTTP hooks",
+        width = 70,
+        controls = {
+            { type = "label", text = f.path .. "," },
+            { type = "label", text = "shown at the right, is code of Lua that runs with your rights" },
+            { type = "label", text = "before and after every request of " .. f.real_dir .. "." },
+            { type = "label", text = was and "It is trusted now." or "Trust it, as it is now?" },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "trust", type = "button", label = "&Trust" },
+                { id = "stop", type = "button", label = "&Stop trusting" },
+                { id = "cancel", type = "button", label = "&Cancel", default = true, cancel = true },
+            } },
+        },
+    }
+    if r == nil or r.button == "cancel" then
+        return
+    end
+    all[f.real_dir] = r.button == "trust" and f.hash or nil
+    local ok, werr = write_file(trust_file, hooks.format_trust(all))
+    if not ok then
+        mc.ui.message(TITLE, tostring(werr))
+        return
+    end
+    mc.ui.status(TITLE .. ": " .. f.path .. (r.button == "trust" and " is trusted" or " is not trusted"))
 end
 
 -- The editor of a .http file, or nil; a key elsewhere is the editor's own.
@@ -1241,6 +1361,17 @@ mc.macro {
     menu = { path = "Command", label = "Import OpenAPI description...", position = 910 },
     action = function(ev)
         import("OpenAPI description", ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "trust-hooks",
+    area = "editor",
+    description = "Read the hooks of Lua beside the .http file, and trust them or not",
+    menu = { path = "Command", label = "Trust HTTP hooks...", position = 911 },
+    action = function(ev)
+        trust_hooks(ev.editor or mc.editor.current())
         return mc.CONSUME
     end,
 }

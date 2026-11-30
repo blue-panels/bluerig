@@ -329,3 +329,78 @@ assert(junit:find('<testsuite name="api.http" tests="3" failures="1" errors="1"'
 assert(junit:find('name="line 9: GET http://h/&lt;b&gt;"', 1, true), junit)
 assert(junit:find('<failure message="line 11: ?? status == 200 (it is 500)">', 1, true), junit)
 assert(junit:find('<error message="connect: refused &amp; gone"/>', 1, true), junit)
+
+-- the hooks: loaded from a text, the pre one changes the request, the post
+-- one checks and gives values; their errors, and one that runs too long
+local hk = require("hooks")
+local h = assert(hk.load([[
+local n = 0
+return {
+  pre = function(req, ctx)
+    n = n + 1
+    req.headers[#req.headers + 1] = { name = "X-Sign", value = req.method .. " " .. ctx.name }
+    req.url = req.url .. "?n=" .. n
+  end,
+  post = function(res, ctx)
+    ctx.check(res.status == 200, "status is 200")
+    ctx.check(res.body:find("ok") == nil, "no ok in the body")
+    ctx.set("seen", res.status)
+  end,
+}
+]], "/w/http-hooks.lua"))
+local spec = { method = "GET", url = "http://h/a", headers = { { name = "A", value = "1" } } }
+assert(hk.pre(h, spec, { name = "list", line = 3 }))
+assert(spec.url == "http://h/a?n=1" and #spec.headers == 2 and spec.headers[2].value == "GET list")
+local given = {}
+local verdicts = hk.post(h, { status = 200, headers = {}, body = "ok", ms = 1 }, { line = 3 },
+    function(name, value) given[name] = value end)
+assert(#verdicts == 2 and verdicts[1].ok and not verdicts[2].ok and verdicts[2].line == 3)
+assert(given.seen == "200")
+-- the same in the global rest, as pm in Postman: the request, the response,
+-- check and set of the hook that runs, nothing of it after
+h = assert(hk.load([[
+return {
+  pre = function()
+    rest.request.url = rest.request.url .. "/" .. rest.name
+  end,
+  post = function()
+    rest.check(rest.response.status == 201, "created")
+    rest.set("line", rest.line)
+    assert(rest.request == nil)
+  end,
+}
+]], "/w/http-hooks.lua"))
+spec = { method = "GET", url = "http://h/a", headers = {} }
+assert(hk.pre(h, spec, { name = "list", line = 3 }))
+assert(spec.url == "http://h/a/list", spec.url)
+given = {}
+verdicts = hk.post(h, { status = 201, headers = {}, body = "" }, { line = 4 },
+    function(name, value) given[name] = value end)
+assert(#verdicts == 1 and verdicts[1].ok and verdicts[1].text == "hook: created")
+assert(given.line == "4")
+assert(rest == nil)
+-- a pre hook that fails stops the request; one that breaks the request too
+local bad = assert(hk.load("return { pre = function(req) error('no token') end }", "/w/h.lua"))
+local ok, why = hk.pre(bad, { method = "GET", url = "http://h/" }, {})
+assert(not ok and why:find("no token"), why)
+bad = assert(hk.load("return { pre = function(req) req.url = 7 end }", "/w/h.lua"))
+ok, why = hk.pre(bad, { method = "GET", url = "http://h/" }, {})
+assert(not ok and why:find("req.url"), why)
+-- a post hook that fails is a failed check
+bad = assert(hk.load("return { post = function() error('boom') end }", "/w/h.lua"))
+verdicts = hk.post(bad, { status = 200, headers = {} }, { line = 9 }, function() end)
+assert(#verdicts == 1 and not verdicts[1].ok and verdicts[1].why:find("boom"))
+-- a loop is stopped
+hk.MAX_INSTRUCTIONS = 100000
+bad = assert(hk.load("return { pre = function() while true do end end }", "/w/h.lua"))
+ok, why = hk.pre(bad, { method = "GET", url = "http://h/" }, {})
+assert(not ok and why:find("too long"), why)
+assert(select(2, hk.load("while true do end", "/w/h.lua")):find("too long"))
+assert(select(2, hk.load("return 1", "/w/h.lua")):find("no table"))
+assert(select(2, hk.load("return { pre = 1 }", "/w/h.lua")):find("not a function"))
+assert(select(2, hk.load("return {", "/w/h.lua")) ~= nil)
+-- what is trusted: a hash a directory
+local t = hk.parse_trust("ab12\t/w\nnot a line\ncd34\t/x y\n")
+assert(t["/w"] == "ab12" and t["/x y"] == "cd34")
+assert(hk.format_trust(t) == "ab12\t/w\ncd34\t/x y\n")
+assert(hk.format_trust({}) == "")
