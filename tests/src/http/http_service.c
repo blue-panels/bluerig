@@ -31,6 +31,7 @@
 
 #include <poll.h>
 #include <string.h>
+#include <unistd.h>
 
 #include <glib.h>
 #include <glib/gstdio.h>
@@ -325,6 +326,90 @@ test_busy (void)
     g_free (s);
 }
 
+static char *top = NULL;
+
+static void
+test_save (void)
+{
+    char *s = open_session ();
+    char *id, *path, *other, *link, *data;
+    GError *error = NULL;
+    GVariant *r;
+    gsize len, i;
+
+    g_ptr_array_set_size (signals, 0);
+    id = start (s, "/large");
+    g_assert_true (wait_signals (1, 10000));
+    path = g_build_filename (top, "body.bin", (char *) NULL);
+
+    // the bytes as they came, from the file of the body
+    r = call_ok (
+        "save_body",
+        g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <%s>}", s, id, path));
+    g_variant_unref (r);
+    g_assert_true (g_file_get_contents (path, &data, &len, NULL));
+    g_assert_cmpuint (len, ==, 1024 * 1024);
+    for (i = 0; i < len; i += 4099)
+        g_assert_cmpuint ((guint8) data[i], ==, i % 251);
+    g_free (data);
+
+    // there already: not without overwrite
+    g_assert_null (
+        call ("save_body",
+              g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <%s>}", s, id, path),
+              &error));
+    g_assert_true (g_str_has_prefix (error->message, "exists"));
+    g_clear_error (&error);
+    // the mode of the file replaced stays
+    g_assert_cmpint (g_chmod (path, 0600), ==, 0);
+    g_variant_unref (call_ok ("save_body",
+                              g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <%s>, "
+                                                    "'overwrite': <true>}",
+                                                    s, id, path)));
+    {
+        GStatBuf st;
+
+        g_assert_cmpint (g_stat (path, &st), ==, 0);
+        g_assert_cmpint (st.st_mode & 0777, ==, 0600);
+    }
+
+    // a link is replaced, the file it points at stays as it was
+    other = g_build_filename (top, "other.txt", (char *) NULL);
+    link = g_build_filename (top, "link.bin", (char *) NULL);
+    g_assert_true (g_file_set_contents (other, "keep", -1, NULL));
+    g_assert_cmpint (symlink (other, link), ==, 0);
+    g_assert_null (
+        call ("save_body",
+              g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <%s>}", s, id, link),
+              &error));
+    g_clear_error (&error);
+    g_variant_unref (call_ok ("save_body",
+                              g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <%s>, "
+                                                    "'overwrite': <true>}",
+                                                    s, id, link)));
+    g_assert_false (g_file_test (link, G_FILE_TEST_IS_SYMLINK));
+    g_assert_true (g_file_get_contents (other, &data, NULL, NULL));
+    g_assert_cmpstr (data, ==, "keep");
+    g_free (data);
+
+    // a path of its own, not one relative to whatever
+    g_assert_null (
+        call ("save_body",
+              g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'target': <'x.bin'>}", s, id),
+              &error));
+    g_clear_error (&error);
+
+    (void) g_remove (path);
+    (void) g_remove (other);
+    (void) g_remove (link);
+    g_free (path);
+    g_free (other);
+    g_free (link);
+    g_free (id);
+    g_variant_unref (call_ok ("close_session", g_variant_new_parsed ("{'session': <%s>}", s)));
+    g_free (s);
+}
+
 /* --------------------------------------------------------------------------------------------- */
 
 int
@@ -332,7 +417,7 @@ main (int argc, char **argv)
 {
     const mc_editor_plugin_t *plugin;
     mc_editor_host_t host;
-    char *top, *error = NULL;
+    char *error = NULL;
     void *data;
     int result;
 
@@ -362,6 +447,7 @@ main (int argc, char **argv)
         server = test_server_start ();
         g_test_add_func ("/http-service/calls", test_service);
         g_test_add_func ("/http-service/busy", test_busy);
+        g_test_add_func ("/http-service/save", test_save);
     }
     result = g_test_run ();
 

@@ -47,7 +47,11 @@
  *                   error_kind, error.  The URLs as a trace shows them: no query, "?..." for
  *                   one.
  *    read_body      session, id, offset, length (at most 64 KiB) -> data (bytes), eof
- *    release        session, id: the result goes; not a cancel
+ *    save_body      session, id, target (an absolute path), overwrite -> bytes; the bytes of the
+ *                   body as they came, decoded; "exists" when the file is there and overwrite is
+ *                   not set: a link is not followed, the file is replaced whole or not at all
+ *    release        session, id: the result goes; not a cancel.  A result never asked for goes
+ *                   by itself after 5 minutes
  *
  *  Signal "finished", id, state: a request has ended; its result waits for the session that
  *  started it.  The signal says nothing else: every script hears it.
@@ -105,6 +109,7 @@ typedef struct
     http_response_t *response;  // NULL while it runs
     gint64 ended;               // monotonic time of the end
     gboolean cancelled;         // a cancel has gone to the worker
+    gboolean asked;             // the result has been asked for: it does not expire
 } http_item_t;
 
 struct http_session_t
@@ -248,7 +253,7 @@ http_expire (http_plugin_t *p)
     {
         const http_item_t *item = (const http_item_t *) value;
 
-        if (item->response != NULL && now - item->ended > HTTP_RESULT_TTL_US)
+        if (item->response != NULL && !item->asked && now - item->ended > HTTP_RESULT_TTL_US)
             g_hash_table_iter_remove (&iter);
     }
 }
@@ -355,6 +360,8 @@ http_item_of (http_plugin_t *p, GVariant *args, http_session_t **session, GError
         item = (http_item_t *) g_hash_table_lookup ((*session)->items, id);
     if (item == NULL)
         g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS, "unknown_request");
+    else if (item->response != NULL)
+        item->asked = TRUE;
     return item;
 }
 
@@ -675,6 +682,45 @@ http_call_read_body (http_plugin_t *p, GVariant *args, GError **error)
 /* --------------------------------------------------------------------------------------------- */
 
 static GVariant *
+http_call_save_body (http_plugin_t *p, GVariant *args, GError **error)
+{
+    http_session_t *session;
+    http_item_t *item = http_item_of (p, args, &session, error);
+    const char *target = NULL;
+    gboolean overwrite = FALSE;
+    GError *e = NULL;
+    GVariantDict dict;
+
+    if (item == NULL)
+        return NULL;
+    if (item->response == NULL)
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "pending");
+        return NULL;
+    }
+    if (!g_variant_lookup (args, "target", "&s", &target))
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: target, the path of the file");
+        return NULL;
+    }
+    (void) g_variant_lookup (args, "overwrite", "b", &overwrite);
+    if (!http_body_save (item->response->body, target, overwrite, &e))
+    {
+        // "exists" for the script to ask before it overwrites
+        g_set_error (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "%s: %s",
+                     e->code == HTTP_BODY_ERROR_EXISTS ? "exists" : "io", e->message);
+        g_error_free (e);
+        return NULL;
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "bytes", "x", (gint64) item->response->body->size);
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
 http_call_release (http_plugin_t *p, GVariant *args, GError **error)
 {
     http_session_t *session;
@@ -726,6 +772,8 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         return http_call_result (p, args, error);
     if (strcmp (method, "read_body") == 0)
         return http_call_read_body (p, args, error);
+    if (strcmp (method, "save_body") == 0)
+        return http_call_save_body (p, args, error);
     if (strcmp (method, "release") == 0)
         return http_call_release (p, args, error);
 

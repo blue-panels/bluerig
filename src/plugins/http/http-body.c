@@ -35,6 +35,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -83,6 +84,24 @@ http_body_write_all (int fd, const guint8 *data, gsize len, GError **error)
         len -= (gsize) n;
     }
     return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The umask of the process, read and not set: umask () would change it for a moment, for every
+   thread and every child started then */
+static mode_t
+http_body_umask (void)
+{
+    char *status = NULL;
+    const char *line;
+    mode_t mask = 022;
+
+    if (g_file_get_contents ("/proc/self/status", &status, NULL, NULL)
+        && (line = strstr (status, "\nUmask:")) != NULL)
+        mask = (mode_t) strtoul (line + 7, NULL, 8) & 0777;
+    g_free (status);
+    return mask;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -262,6 +281,76 @@ http_body_append (http_body_t *body, const void *data, gsize len, const char *di
         g_byte_array_append (body->mem, (const guint8 *) data, (guint) len);
     body->size += len;
     return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+gboolean
+http_body_save (const http_body_t *body, const char *path, gboolean overwrite, GError **error)
+{
+    char *dir, *target;
+    guint8 *buf;
+    gsize offset = 0;
+    gboolean ok = TRUE;
+    int fd;
+
+    if (!g_path_is_absolute (path))
+    {
+        g_set_error (error, HTTP_BODY_ERROR, HTTP_BODY_ERROR_IO, "%s: not an absolute path", path);
+        return FALSE;
+    }
+    if (overwrite)
+    {
+        // a file of its own beside it, put in its place once whole
+        dir = g_path_get_dirname (path);
+        target = g_build_filename (dir, ".bluerig-body-XXXXXX", (char *) NULL);
+        g_free (dir);
+        fd = g_mkstemp_full (target, O_WRONLY | O_CLOEXEC, 0600);
+    }
+    else
+    {
+        target = g_strdup (path);
+        fd = open (target, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0666);
+    }
+    if (fd < 0)
+    {
+        if (!overwrite && errno == EEXIST)
+            g_set_error (error, HTTP_BODY_ERROR, HTTP_BODY_ERROR_EXISTS, "%s is there", path);
+        else
+            http_body_io_error (error, path, errno);
+        g_free (target);
+        return FALSE;
+    }
+    // the mode of the file replaced, else as a new file would be: the umask of the user
+    if (overwrite)
+    {
+        struct stat st;
+
+        if (lstat (path, &st) == 0 && S_ISREG (st.st_mode))
+            (void) fchmod (fd, st.st_mode & 07777);
+        else
+            (void) fchmod (fd, 0666 & ~http_body_umask ());
+    }
+
+    buf = g_malloc (64 * 1024);
+    while (ok && offset < body->size)
+    {
+        const gssize n = http_body_read (body, offset, buf, 64 * 1024, error);
+
+        ok = n > 0 && http_body_write_all (fd, buf, (gsize) n, error);
+        if (n == 0)
+            ok = http_body_io_error (error, "the body", EIO);
+        offset += n > 0 ? (gsize) n : 0;
+    }
+    g_free (buf);
+    if (close (fd) != 0 && ok)
+        ok = http_body_io_error (error, path, errno);
+    if (ok && overwrite && rename (target, path) != 0)
+        ok = http_body_io_error (error, path, errno);
+    if (!ok)
+        (void) unlink (target);
+    g_free (target);
+    return ok;
 }
 
 /* --------------------------------------------------------------------------------------------- */

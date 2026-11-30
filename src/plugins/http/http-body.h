@@ -19,7 +19,8 @@
 typedef enum
 {
     HTTP_BODY_ERROR_LIMIT,  // the bodies kept together would take more than the quota
-    HTTP_BODY_ERROR_IO      // the file cannot be made, written or read
+    HTTP_BODY_ERROR_IO,     // the file cannot be made, written or read
+    HTTP_BODY_ERROR_EXISTS  // the file to save into is there
 } http_body_error_t;
 
 /*** structures declarations (and typedefs of structures)*****************************************/
@@ -59,6 +60,12 @@ void http_body_clear (http_body_t *body);
    there, which has to be the user's own and no link.  FALSE with @error, the body as it was. */
 gboolean http_body_append (http_body_t *body, const void *data, gsize len, const char *dir,
                            GError **error);
+
+/* The bytes into the file @path, absolute: a new file, or with @overwrite the file there put in
+   place whole, a link replaced and not followed.  FALSE with @error, HTTP_BODY_ERROR_EXISTS when
+   the file is there and @overwrite is not set. */
+gboolean http_body_save (const http_body_t *body, const char *path, gboolean overwrite,
+                         GError **error);
 
 /* At most @len bytes from @offset; -1 with @error */
 gssize http_body_read (const http_body_t *body, gsize offset, void *buf, gsize len, GError **error);
