@@ -25,6 +25,9 @@
    G_FILE_ERROR_PERM when it is not safe. */
 GBytes *http_file_read_private (const char *path, GError **error);
 
+/* The SHA-256 of a file of at most HTTP_PRIVATE_MAX bytes, in hex; NULL with @error */
+char *http_file_sha256 (const char *path, GError **error);
+
 /* The real path of @path, links and all followed, and whether it is in the directory @root, the
    same way; NULL with @error when it is not there or not a plain file */
 char *http_file_real (const char *path, const char *root, gboolean *inside, gint64 *size,

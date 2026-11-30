@@ -47,6 +47,8 @@
  *                   user's, no link, 0600; "missing", "unsafe" (with what to do), "io"
  *    file_info      path, root -> real (the path, links followed), inside (it is under root,
  *                   the same way), size: for a script that sends a file, a plain one
+ *    file_hash      path, or data (the bytes) -> sha256 (hex): what a script trusts is a
+ *                   content, not a name; "missing" when the file is not there
  *    cancel         session, id -> accepted; reason (already_finished, unknown_request) when not
  *    result         session, id -> state (pending, complete, error, cancelled), status,
  *                   http_version, headers, trailers, body_size, total_ms, url, redirects,
@@ -823,6 +825,64 @@ http_call_file_info (GVariant *args, GError **error)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The SHA-256 of a file: what a script trusts is that content, not a name */
+static GVariant *
+http_call_file_hash (GVariant *args, GError **error)
+{
+    const char *path = NULL;
+    GError *e = NULL;
+    GVariantDict dict;
+    GVariant *data;
+    char *hex;
+
+    // bytes the script has read: the hash is of what it runs, not of the file a moment later
+    data = args != NULL ? g_variant_lookup_value (args, "data", NULL) : NULL;
+    if (data != NULL)
+    {
+        gsize len = 0;
+        const char *bytes = NULL;
+
+        if (g_variant_is_of_type (data, G_VARIANT_TYPE_STRING))
+            bytes = g_variant_get_string (data, &len);
+        else if (g_variant_is_of_type (data, G_VARIANT_TYPE_BYTESTRING))
+            bytes = g_variant_get_fixed_array (data, &len, 1);
+        hex = bytes != NULL
+            ? g_compute_checksum_for_data (G_CHECKSUM_SHA256, (const guchar *) bytes, len)
+            : NULL;
+        g_variant_unref (data);
+        if (hex == NULL)
+        {
+            g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                                 "invalid_request: data, a string");
+            return NULL;
+        }
+        g_variant_dict_init (&dict, NULL);
+        g_variant_dict_insert (&dict, "sha256", "s", hex);
+        g_free (hex);
+        return g_variant_dict_end (&dict);
+    }
+    if (args == NULL || !g_variant_lookup (args, "path", "&s", &path))
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: path, the file");
+        return NULL;
+    }
+    hex = http_file_sha256 (path, &e);
+    if (hex == NULL)
+    {
+        g_set_error (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "%s: %s",
+                     e->code == G_FILE_ERROR_NOENT ? "missing" : "io", e->message);
+        g_error_free (e);
+        return NULL;
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "sha256", "s", hex);
+    g_free (hex);
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 http_call_release (http_plugin_t *p, GVariant *args, GError **error)
 {
@@ -881,6 +941,8 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         return http_call_read_private (args, error);
     if (strcmp (method, "file_info") == 0)
         return http_call_file_info (args, error);
+    if (strcmp (method, "file_hash") == 0)
+        return http_call_file_hash (args, error);
     if (strcmp (method, "save_body") == 0)
         return http_call_save_body (p, args, error);
     if (strcmp (method, "release") == 0)

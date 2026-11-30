@@ -134,6 +134,37 @@ http_file_read_private (const char *path, GError **error)
 /* --------------------------------------------------------------------------------------------- */
 
 char *
+http_file_sha256 (const char *path, GError **error)
+{
+    char *data = NULL;
+    gsize len = 0;
+    char *hex;
+    struct stat st;
+
+    // the size first: a large file is not read for nothing
+    if (stat (path, &st) == 0 && st.st_size > HTTP_PRIVATE_MAX)
+    {
+        g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "%s is larger than %d bytes", path,
+                     HTTP_PRIVATE_MAX);
+        return NULL;
+    }
+    if (!g_file_get_contents (path, &data, &len, error))
+        return NULL;
+    if (len > HTTP_PRIVATE_MAX)
+    {
+        g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "%s is larger than %d bytes", path,
+                     HTTP_PRIVATE_MAX);
+        g_free (data);
+        return NULL;
+    }
+    hex = g_compute_checksum_for_data (G_CHECKSUM_SHA256, (const guchar *) data, len);
+    g_free (data);
+    return hex;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+char *
 http_file_real (const char *path, const char *root, gboolean *inside, gint64 *size, GError **error)
 {
     char *real, *real_root;

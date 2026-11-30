@@ -532,6 +532,32 @@ test_files (void)
     g_assert_false (inside);
     g_variant_unref (r);
 
+    // the hash of a content: another content, another hash
+    r = call_ok ("file_hash", g_variant_new_parsed ("{'path': <%s>}", inner));
+    {
+        char *hex = string_of (r, "sha256");
+
+        // SHA-256 of "x"
+        g_assert_cmpstr (hex, ==,
+                         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881");
+        g_free (hex);
+    }
+    g_variant_unref (r);
+    // of the bytes given, the same
+    r = call_ok ("file_hash", g_variant_new_parsed ("{'data': <'x'>}"));
+    {
+        char *hex = string_of (r, "sha256");
+
+        g_assert_cmpstr (hex, ==,
+                         "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881");
+        g_free (hex);
+    }
+    g_variant_unref (r);
+    g_assert_null (
+        call ("file_hash", g_variant_new_parsed ("{'path': <'/nonexistent/h'>}"), &error));
+    g_assert_true (g_str_has_prefix (error->message, "missing"));
+    g_clear_error (&error);
+
     (void) g_remove (escape);
     (void) g_remove (inner);
     (void) g_rmdir (sub);
