@@ -2280,7 +2280,7 @@ test_count_shipped_package (const char *runtime_name, const char *id, const char
     static const char *const shipped[] = {
         "base64-decode",   "draw-table",     "format-paragraph", "insert-command-output",
         "insert-datetime", "insert-literal", "sort-selection",   "notify-editor-save",
-        "render-markdown", "render-json",    "render-xml",
+        "render-markdown", "render-json",    "render-xml",       "rest",
     };
     guint *count = (guint *) user_data;
     guint i;
@@ -2333,7 +2333,7 @@ START_TEST (test_lua_runtime_loads_the_shipped_editor_scripts)
                    runtime_error_details != NULL ? runtime_error_details : "");
 
     mc_runtime_plugins_enumerate_package_details (test_count_shipped_package, &packages);
-    ck_assert_uint_eq (packages, 11);
+    ck_assert_uint_eq (packages, 12);
     mc_runtime_plugins_enumerate_actions ("editor", test_count_action, &actions);
     ck_assert_uint_ge (actions, 7);
 }
