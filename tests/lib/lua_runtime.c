@@ -1698,16 +1698,15 @@ START_TEST (test_lua_runtime_calls_services)
 }
 END_TEST
 
-/* The view of JSON of the Preview: its lib/, as it ships, read by a script that checks it */
+/* The view of JSON of the Preview and of the responses of rest: shared modules, as they ship,
+   read by a script that checks them */
 START_TEST (test_lua_render_json_view)
 {
-    char *source = g_build_filename (TEST_LUA_SCRIPTS_DIR, "render-json", "lib", (char *) NULL);
     char *root = g_build_filename (user_scripts_dir, "json-check", (char *) NULL);
-    char *lib = g_build_filename (root, "lib", (char *) NULL);
     char *ini_path = g_build_filename (root, "lua.ini", (char *) NULL);
     char *entry_path = g_build_filename (root, "init.lua", (char *) NULL);
 
-    copy_script_tree (source, lib);
+    ck_assert_int_eq (g_mkdir_with_parents (root, 0700), 0);
     // a package of the user takes the shared modules of the user
     copy_script_tree (TEST_LUA_MODULES_DIR, user_modules_dir);
     write_file (ini_path, "[Lua]\nid=json-check\napi_version=1\nname=JSON check\nentry=init.lua\n");
@@ -1764,9 +1763,7 @@ START_TEST (test_lua_render_json_view)
 
     g_free (entry_path);
     g_free (ini_path);
-    g_free (lib);
     g_free (root);
-    g_free (source);
 }
 END_TEST
 
