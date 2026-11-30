@@ -135,6 +135,17 @@ local function show(title, lines)
     window = r.id
 end
 
+local function version_text(version)
+    if version == nil or version == 0 then
+        return "?"
+    elseif version == 20 then
+        return "2"
+    elseif version == 30 then
+        return "3"
+    end
+    return string.format("%d.%d", version // 10, version % 10)
+end
+
 local function show_result(id, label)
     local result, err = http:call("result", { session = session, id = id })
     if result == nil then
@@ -142,16 +153,37 @@ local function show_result(id, label)
         return
     end
 
-    local lines = { label, "" }
+    local lines = {}
     local title
+    local ms = math.floor((result.total_ms or 0) + 0.5)
     if result.state == "complete" then
-        local version = result.http_version or 0
         lines[1] = string.format("HTTP/%s %d    %d ms    %d bytes",
-            version == 0 and "?" or version == 20 and "2" or version == 30 and "3"
-                or string.format("%d.%d", version // 10, version % 10),
-            result.status, math.floor(result.total_ms + 0.5), result.body_size)
-        lines[2] = label
-        lines[3] = ""
+            version_text(result.http_version), result.status, ms, result.body_size)
+        title = string.format("Response: %d / %d ms", result.status, ms)
+    elseif result.state == "cancelled" then
+        lines[1] = "Cancelled"
+        title = "Response: cancelled"
+    else
+        lines[1] = string.format("Error (%s): %s", result.error_kind or "?",
+            result.error or "")
+        title = "Response: " .. (result.error_kind or "error")
+    end
+    lines[#lines + 1] = label
+    -- the redirects followed, and where the last one went
+    for _, hop in ipairs(result.trace or {}) do
+        lines[#lines + 1] = string.format("  %d  %s %s", hop.status, hop.method, hop.url)
+    end
+    if (result.redirects or 0) > 0 and result.url ~= nil then
+        lines[#lines + 1] = "  ->  " .. result.url
+    end
+    lines[#lines + 1] = ""
+
+    -- a response came, whole or not: a redirect not followed is read too
+    if result.state ~= "cancelled" and (result.status or 0) > 0 then
+        if result.state ~= "complete" then
+            lines[#lines + 1] = string.format("HTTP/%s %d",
+                version_text(result.http_version), result.status)
+        end
         for _, h in ipairs(result.headers or {}) do
             lines[#lines + 1] = h.name .. ": " .. h.value
         end
@@ -168,15 +200,12 @@ local function show_result(id, label)
                 lines[#lines + 1] = "(cut at " .. MAX_BODY .. " bytes)"
             end
         end
-        title = string.format("Response: %d / %d ms", result.status,
-            math.floor(result.total_ms + 0.5))
-    elseif result.state == "cancelled" then
-        lines[1] = "Cancelled"
-        title = "Response: cancelled"
-    else
-        lines[1] = string.format("Error (%s): %s", result.error_kind or "?",
-            result.error or "")
-        title = "Response: " .. (result.error_kind or "error")
+        if #(result.trailers or {}) > 0 then
+            lines[#lines + 1] = ""
+            for _, h in ipairs(result.trailers) do
+                lines[#lines + 1] = h.name .. ": " .. h.value
+            end
+        end
     end
     show(title, lines)
     mc.ui.status("")
