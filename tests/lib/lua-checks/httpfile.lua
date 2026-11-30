@@ -236,3 +236,96 @@ assert(select(2, ck.parse_env("A=1\nnot a line\n")).line == 2)
 local envs = assert(ck.parse_environments('{"dev": {"host": "h", "port": 80}, "prod": {"host": "p"}}'))
 assert(envs.dev.host == "h" and envs.dev.port == "80" and envs.prod.host == "p")
 assert(ck.parse_environments("{") == nil)
+
+-- the imports: what comes out reads as a .http file, and the losses are told
+local im = require("importers")
+local postman = [[{
+  "info": {"name": "Shop", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"},
+  "variable": [{"key": "base", "value": "https://api.shop"}, {"key": "bad-name", "value": "x"}],
+  "auth": {"type": "bearer", "bearer": [{"key": "token", "value": "{{tok}}"}]},
+  "event": [{"listen": "prerequest", "script": {"exec": ["pm.environment.set('a', 1);"]}}],
+  "item": [
+    {"name": "Users", "item": [
+      {"name": "List", "request": {"method": "GET", "url": {"raw": "{{base}}/users?page=1"},
+        "header": [{"key": "Accept", "value": "application/json"}, {"key": "X-Off", "value": "1", "disabled": true}]}},
+      {"name": "Create", "event": [{"listen": "test", "script": {"exec": ["pm.test('ok', () => {});"]}}],
+        "request": {"method": "POST", "url": "{{base}}/users",
+          "body": {"mode": "raw", "raw": "{\"name\": \"Al\"}\n### not a separator", "options": {"raw": {"language": "json"}}}}}
+    ]},
+    {"name": "Upload", "request": {"method": "POST", "url": "{{base}}/up", "auth": {"type": "basic",
+      "basic": [{"key": "username", "value": "u"}, {"key": "password", "value": "p"}]},
+      "body": {"mode": "formdata", "formdata": [{"key": "f", "type": "file", "src": "/tmp/a.png"},
+        {"key": "t", "value": "v"}]}}},
+    {"name": "Form", "request": {"method": "PUT", "url": "{{base}}/f", "auth": {"type": "oauth2"},
+      "body": {"mode": "urlencoded", "urlencoded": [{"key": "a", "value": "1"}, {"key": "b", "value": "2"}]}}}
+  ]
+}]]
+local res = assert(im.postman(postman))
+assert(res.count == 4, res.count)
+local pf = parse(res.http)
+assert(#pf.requests == 4)
+assert(pf.vars.base.value == "https://api.shop")
+local list = pf.requests[1]
+assert(list.name == "Users / List" and list.method == "GET" and list.url == "{{base}}/users?page=1")
+assert(list.headers[1].value == "Bearer {{tok}}" and list.headers[2].name == "Accept" and #list.headers == 2)
+local create = pf.requests[2]
+assert(create.method == "POST" and create.headers[2].value == "application/json")
+assert(create.body == '{"name": "Al"}\n ### not a separator', create.body)
+local up = pf.requests[3]
+assert(up.headers[1].value == "Basic u:p" and up.parts ~= nil and up.parts[2].file == "/tmp/a.png")
+assert(pf.requests[4].body == "a=1&b=2")
+assert(res.scripts:find("pm.environment.set", 1, true) and res.scripts:find("pm.test", 1, true))
+local report = table.concat(res.report, "\n")
+assert(report:find("bad-name", 1, true) and report:find("oauth2", 1, true) and report:find("2 scripts", 1, true),
+    report)
+assert(select(2, im.postman('{"item": [], "info": {"schema": "v1.0.0"}}')):find("v2"))
+assert(select(2, im.postman("[1]")):find("no item"))
+
+local openapi = [[{
+  "openapi": "3.0.1", "info": {"title": "Pets"},
+  "servers": [{"url": "https://pets.example/v1/"}],
+  "paths": {
+    "/pets/{petId}": {
+      "parameters": [{"name": "petId", "in": "path"}],
+      "get": {"summary": "One pet", "parameters": [{"name": "fields", "in": "query"},
+        {"name": "X-Trace", "in": "header"}, {"name": "sid", "in": "cookie"}]},
+      "delete": {"operationId": "deletePet"}
+    },
+    "/pets": {
+      "post": {"requestBody": {"content": {"application/json": {"example": {"name": "Rex", "age": 3, "tags": ["a"]}}}}},
+      "put": {"requestBody": {"content": {"application/json": {"schema": {"type": "object"}}}}}
+    }
+  }
+}]]
+res = assert(im.openapi(openapi))
+assert(res.count == 4, res.count)
+local of = parse(res.http)
+assert(of.vars.baseUrl.value == "https://pets.example/v1")
+local post = of.requests[1]
+assert(post.method == "PUT" or post.method == "POST")
+local by = {}
+for _, r in ipairs(of.requests) do
+    by[r.method .. " " .. r.url] = r
+end
+local one = by["GET {{baseUrl}}/pets/{{petId}}?fields={{fields}}"]
+assert(one ~= nil and one.name == "One pet" and one.headers[1].value == "{{X_Trace}}", res.http)
+assert(by["DELETE {{baseUrl}}/pets/{{petId}}"].name == "deletePet")
+local created = by["POST {{baseUrl}}/pets"]
+assert(created.body == '{\n  "age": 3,\n  "name": "Rex",\n  "tags": [\n    "a"\n  ]\n}', created.body)
+assert(by["PUT {{baseUrl}}/pets"].body == "{}")
+report = table.concat(res.report, "\n")
+assert(report:find("cookie sid", 1, true) and report:find("PUT /pets: no example", 1, true), report)
+assert(select(2, im.openapi("openapi: 3.0.0\n")):find("YAML"))
+assert(select(2, im.openapi('{"swagger": "2.0"}')):find("Swagger"))
+
+-- JUnit: a case a request, a failure for its checks, an error when it went wrong
+local junit = im.junit("api.http", {
+    { line = 2, label = "GET http://h/a", status = 200, ms = 12, verdicts = { { ok = true } } },
+    { line = 9, label = "GET http://h/<b>", status = 500, ms = 3,
+      verdicts = { { ok = false, line = 11, text = "?? status == 200", why = "it is 500" } } },
+    { line = 20, label = "POST http://h/c", error = "connect: refused & gone" },
+}, "2026-11-30T10:00:00")
+assert(junit:find('<testsuite name="api.http" tests="3" failures="1" errors="1"', 1, true), junit)
+assert(junit:find('name="line 9: GET http://h/&lt;b&gt;"', 1, true), junit)
+assert(junit:find('<failure message="line 11: ?? status == 200 (it is 500)">', 1, true), junit)
+assert(junit:find('<error message="connect: refused &amp; gone"/>', 1, true), junit)

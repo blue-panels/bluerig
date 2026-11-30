@@ -17,11 +17,14 @@
 -- "?? status == 200" at the end of a request checks its response, ">> token
 -- = json $.token" gives a value to the requests after it.  Command > Run
 -- HTTP requests sends those of the file one after the other and tells how
--- their checks went.  The requests sent are kept in a history: no bodies, no
--- queries, no secrets.
+-- their checks went, and Save HTTP run as JUnit... writes that report for a
+-- CI.  The requests sent are kept in a history: no bodies, no queries, no
+-- secrets.  Import Postman collection... and Import OpenAPI description...
+-- make a .http file of those, and tell what could not go into it.
 
 local httpfile = require("httpfile")
 local checks = require("checks")
+local importers = require("importers")
 
 local http = mc.service("http")
 local viewer = mc.service("viewer")
@@ -52,6 +55,7 @@ local environment = nil  -- the name of the environment chosen
 local allowed = {}    -- the files out of their directory the user let go, by real path
 local warned = {}     -- the files of secrets told to be in git
 local run = nil       -- { queue, file, dir, path, results }: the requests of a file, in turn
+local last_run = nil  -- the run that ended last, for its report in JUnit
 local history_file = nil
 
 ------------------------------------------------------------------------
@@ -678,6 +682,7 @@ local function show_report()
             end
         end
     end
+    last_run = { path = run.path, results = run.results, stamp = os.date("!%Y-%m-%dT%H:%M:%S") }
     table.insert(lines, 1, string.format("%s: %d requests, %d passed, %d failed, %d not sent or not answered",
         run.path or "", #run.results, passed, failed, errors))
     table.insert(lines, 2, "")
@@ -860,6 +865,144 @@ local function save_response()
         return
     end
     mc.ui.status(string.format("%s: %d bytes into %s", TITLE, saved.bytes, path))
+end
+
+-- A path asked of the user, from @value; nil when the user does not give one
+local function ask_path(title, text, value)
+    local r = mc.ui.dialog {
+        title = title,
+        width = 70,
+        controls = {
+            { type = "label", text = text },
+            { id = "path", type = "input", value = value, expand_x = true, history = "rest-files",
+              completion = { "files" }, complete_on_tab = true },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "ok", type = "button", label = "&OK", default = true },
+                { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+            } },
+        },
+    }
+    if r == nil or r.button ~= "ok" or r.values.path == "" then
+        return nil
+    end
+    return r.values.path
+end
+
+-- A path the user typed, from the directory of the .http file when it is relative
+local function in_dir(dir, path)
+    if path == nil or path:sub(1, 1) == "/" then
+        return path
+    end
+    return dir .. "/" .. path
+end
+
+-- Whether a file may be written: not there, or the user lets it be replaced
+local function may_write(path)
+    local f = io.open(path, "rb")
+    if f == nil then
+        return true
+    end
+    f:close()
+    local r = mc.ui.dialog {
+        title = TITLE,
+        controls = {
+            { type = "label", text = path .. " is there. Overwrite it?" },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "yes", type = "button", label = "&Overwrite" },
+                { id = "no", type = "button", label = "&Cancel", default = true, cancel = true },
+            } },
+        },
+    }
+    return r ~= nil and r.button == "yes"
+end
+
+local function write_file(path, text)
+    local f, err = io.open(path, "wb")
+    if f == nil then
+        return nil, err
+    end
+    local ok, werr = f:write(text)
+    f:close()
+    if not ok then
+        return nil, werr
+    end
+    return true
+end
+
+-- A collection of another client made into a .http file beside it
+local function import(kind, editor)
+    local dir = dir_of(editor ~= nil and editor:path() or nil)
+    local source = in_dir(dir, ask_path("Import " .. kind, "The file of the " .. kind .. ", in JSON:",
+        dir .. "/"))
+    if source == nil then
+        return
+    end
+    local text = read_text(source)
+    if text == nil then
+        mc.ui.message(TITLE, "Cannot read " .. source)
+        return
+    end
+    local result, err
+    if kind == "Postman collection" then
+        result, err = importers.postman(text)
+    else
+        result, err = importers.openapi(text)
+    end
+    if result == nil then
+        mc.ui.message(TITLE, source .. ": " .. err)
+        return
+    end
+    local target = source:gsub("%.[Jj][Ss][Oo][Nn]$", "") .. ".http"
+    target = in_dir(dir, ask_path("Import " .. kind, string.format("%d requests into:", result.count), target))
+    if target == nil or not may_write(target) then
+        return
+    end
+    local ok, werr = write_file(target, result.http)
+    if not ok then
+        mc.ui.message(TITLE, tostring(werr))
+        return
+    end
+    local lines = { string.format("%s: %d requests into %s", source, result.count, target) }
+    if result.scripts ~= nil then
+        local scripts = target:gsub("%.http$", "") .. ".scripts.txt"
+        if may_write(scripts) and write_file(scripts, result.scripts) then
+            lines[#lines + 1] = "The scripts, never run here, kept as text in " .. scripts
+        end
+    end
+    lines[#lines + 1] = ""
+    if #result.report == 0 then
+        lines[#lines + 1] = "Nothing was lost on the way."
+    else
+        lines[#lines + 1] = "What was not carried over:"
+        for _, line in ipairs(result.report) do
+            lines[#lines + 1] = "  " .. line
+        end
+    end
+    viewer:call("open", { title = "Import: " .. kind, text = table.concat(lines, "\n") .. "\n",
+                          place = "bottom", size = 30, focus = true })
+end
+
+local function save_junit(editor)
+    if last_run == nil then
+        mc.ui.message(TITLE, "No run of HTTP requests yet: Command > Run HTTP requests")
+        return
+    end
+    local base = (last_run.path or (dir_of(editor ~= nil and editor:path() or nil) .. "/requests.http"))
+        :gsub("%.http$", ""):gsub("%.rest$", "")
+    local target = in_dir(dir_of(last_run.path), ask_path("Save HTTP run as JUnit",
+        "The report of the last run, as JUnit, into:", base .. ".junit.xml"))
+    if target == nil or not may_write(target) then
+        return
+    end
+    local name = (last_run.path or "requests"):match("([^/]+)$")
+    local ok, err = write_file(target, importers.junit(name, last_run.results, last_run.stamp))
+    if not ok then
+        mc.ui.message(TITLE, tostring(err))
+        return
+    end
+    mc.ui.status(TITLE .. ": the report is in " .. target)
 end
 
 -- The editor of a .http file, or nil; a key elsewhere is the editor's own.
@@ -1065,6 +1208,39 @@ mc.macro {
             end
         end
         mc.ui.status(TITLE .. ": the history is cleared")
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "save-junit",
+    area = "editor",
+    description = "Save the report of the last run of HTTP requests as JUnit",
+    menu = { path = "Command", label = "Save HTTP run as JUnit...", position = 908 },
+    action = function(ev)
+        save_junit(ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "import-postman",
+    area = "editor",
+    description = "Make a .http file of a collection of Postman",
+    menu = { path = "Command", label = "Import Postman collection...", position = 909 },
+    action = function(ev)
+        import("Postman collection", ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "import-openapi",
+    area = "editor",
+    description = "Make a .http file of a description of OpenAPI 3, in JSON",
+    menu = { path = "Command", label = "Import OpenAPI description...", position = 910 },
+    action = function(ev)
+        import("OpenAPI description", ev.editor or mc.editor.current())
         return mc.CONSUME
     end,
 }
