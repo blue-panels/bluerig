@@ -15,6 +15,7 @@
 
 typedef void CURL;
 typedef void CURLM;
+typedef void CURLU;
 typedef int CURLcode;
 typedef int CURLMcode;
 typedef gint64 curl_off_t;
@@ -54,10 +55,24 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLOPT_POSTFIELDSIZE_LARGE 30120
 
 /* CURLINFO */
+#define HTTP_CURLINFO_REDIRECT_URL  0x10001f
 #define HTTP_CURLINFO_PRIVATE       0x100015
 #define HTTP_CURLINFO_RESPONSE_CODE 0x200002
 #define HTTP_CURLINFO_HTTP_VERSION  0x20002e
 #define HTTP_CURLINFO_TOTAL_TIME    0x300003
+
+/* CURLUPart and the flags of the URL API */
+#define HTTP_CURLUPART_URL      0
+#define HTTP_CURLUPART_SCHEME   1
+#define HTTP_CURLUPART_USER     2
+#define HTTP_CURLUPART_PASSWORD 3
+#define HTTP_CURLUPART_HOST     5
+#define HTTP_CURLUPART_PORT     6
+#define HTTP_CURLUPART_PATH     7
+#define HTTP_CURLUPART_QUERY    8
+#define HTTP_CURLUPART_FRAGMENT 9
+#define HTTP_CURLU_DEFAULT_PORT (1U << 0)
+#define HTTP_CURLUE_OK          0
 
 /* CURLMoption */
 #define HTTP_CURLMOPT_MAX_TOTAL_CONNECTIONS 13
@@ -157,6 +172,12 @@ typedef struct
     CURLMcode (*curl_multi_wakeup) (CURLM *multi);
     http_curl_msg_t *(*curl_multi_info_read) (CURLM *multi, int *msgs_in_queue);
     CURLMcode (*curl_multi_cleanup) (CURLM *multi);
+
+    CURLU *(*curl_url) (void);
+    void (*curl_url_cleanup) (CURLU *url);
+    int (*curl_url_set) (CURLU *url, int part, const char *content, unsigned int flags);
+    int (*curl_url_get) (const CURLU *url, int part, char **content, unsigned int flags);
+    void (*curl_free) (void *p);
 } http_curl_t;
 
 /*** global variables defined in .c file *********************************************************/

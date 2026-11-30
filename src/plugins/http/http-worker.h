@@ -37,9 +37,11 @@ typedef void (*http_worker_done_fn) (GPtrArray *done, void *data);
 
 /*** declarations of public functions ************************************************************/
 
-/* The thread, and its pipe watched by the loop of the editor; NULL with @error */
-http_worker_t *http_worker_new (const http_curl_t *curl, http_worker_done_fn done, void *data,
-                                GError **error);
+/* The thread, and its pipe watched by the loop of the editor; NULL with @error.  The bodies
+   larger than HTTP_BODY_MEMORY_MAX go to files of @spill_dir; all the bodies, those that come and
+   those kept, take at most @quota bytes. */
+http_worker_t *http_worker_new (const http_curl_t *curl, const char *spill_dir, gint quota,
+                                http_worker_done_fn done, void *data, GError **error);
 /* Stop the thread: what runs is cancelled, what has ended and was not told is dropped */
 void http_worker_free (http_worker_t *worker);
 

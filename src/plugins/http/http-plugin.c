@@ -38,10 +38,14 @@
  *    close_session  session: what runs is cancelled, the results go
  *    start          session, method, url, headers (a list of { name, value }), body (a string,
  *                   bytes or text), timeout_ms, connect_timeout_ms, max_response_bytes,
- *                   http_version ("1.0", "1.1", "2") -> id
+ *                   http_version ("1.0", "1.1", "2"), redirect ({ follow = true, max = 10 })
+ *                   -> id
  *    cancel         session, id -> accepted; reason (already_finished, unknown_request) when not
  *    result         session, id -> state (pending, complete, error, cancelled), status,
- *                   http_version, headers, body_size, total_ms, error_kind, error
+ *                   http_version, headers, trailers, body_size, total_ms, url, redirects,
+ *                   trace (a list of { method, url, status }: the hops before the last),
+ *                   error_kind, error.  The URLs as a trace shows them: no query, "?..." for
+ *                   one.
  *    read_body      session, id, offset, length (at most 64 KiB) -> data (bytes), eof
  *    release        session, id: the result goes; not a cancel
  *
@@ -49,7 +53,13 @@
  *  started it.  The signal says nothing else: every script hears it.
  *
  *  A status of 4xx or 5xx is a response like any other: state complete.  The errors, error_kind:
- *  invalid_request, busy, dns, connect, tls, timeout, io, limit, internal.
+ *  invalid_request, busy, dns, connect, tls, timeout, io, limit, redirect_policy, internal.
+ *
+ *  The redirects 301, 302, 303, 307 and 308 are followed on the origin of the request only, and
+ *  from http to https on its host: a redirect elsewhere, or from https to http, ends the request
+ *  with redirect_policy, the response of the redirect kept.  POST becomes GET after 301 and 302,
+ *  anything but HEAD after 303, and the body and its headers go then.  The time of the request
+ *  is that of all its hops.
  */
 
 #include <config.h>
@@ -130,6 +140,7 @@ static const char *const http_option_keys[] = {
     "connect_timeout_ms",
     "max_response_bytes",
     "http_version",
+    "redirect",
 };
 
 /* --------------------------------------------------------------------------------------------- */
@@ -224,28 +235,22 @@ http_answer_empty (void)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* The results nobody has asked for go after a while; the bytes of those that stay */
-static gsize
+/* The results nobody has asked for go after a while */
+static void
 http_expire (http_plugin_t *p)
 {
     const gint64 now = g_get_monotonic_time ();
     GHashTableIter iter;
     gpointer value;
-    gsize bytes = 0;
 
     g_hash_table_iter_init (&iter, p->items);
     while (g_hash_table_iter_next (&iter, NULL, &value))
     {
         const http_item_t *item = (const http_item_t *) value;
 
-        if (item->response == NULL)
-            continue;
-        if (now - item->ended > HTTP_RESULT_TTL_US)
+        if (item->response != NULL && now - item->ended > HTTP_RESULT_TTL_US)
             g_hash_table_iter_remove (&iter);
-        else
-            bytes += item->response->body->len;
     }
-    return bytes;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -305,7 +310,11 @@ http_worker_ready (http_plugin_t *p, GError **error)
     {
         GError *e = NULL;
 
-        p->worker = http_worker_new (curl, http_requests_done, p, &e);
+        // the large bodies in the cache of the user, in files without a name
+        char *dir = g_build_filename (g_get_user_cache_dir (), "bluerig", "http", (char *) NULL);
+
+        p->worker = http_worker_new (curl, dir, HTTP_BODIES_MAX, http_requests_done, p, &e);
+        g_free (dir);
         if (p->worker != NULL)
             return TRUE;
         message = g_strdup (e->message);
@@ -464,7 +473,8 @@ http_call_start (http_plugin_t *p, GVariant *args, GError **error)
     request = http_request_new (args, http_start_own_keys, error);
     if (request == NULL)
         return NULL;
-    if (g_hash_table_size (p->items) >= HTTP_RESULTS_MAX || http_expire (p) > HTTP_BODIES_MAX)
+    http_expire (p);
+    if (g_hash_table_size (p->items) >= HTTP_RESULTS_MAX)
     {
         http_request_free (request);
         g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED,
@@ -531,6 +541,28 @@ http_call_cancel (http_plugin_t *p, GVariant *args, GError **error)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* Headers as aa{sv}: name and value */
+static GVariant *
+http_headers_variant (const GPtrArray *list)
+{
+    GVariantBuilder b;
+    guint i;
+
+    g_variant_builder_init (&b, G_VARIANT_TYPE ("aa{sv}"));
+    for (i = 0; i < list->len; i++)
+    {
+        const http_header_t *h = (const http_header_t *) g_ptr_array_index (list, i);
+
+        g_variant_builder_open (&b, G_VARIANT_TYPE ("a{sv}"));
+        g_variant_builder_add (&b, "{sv}", "name", g_variant_new_string (h->name));
+        g_variant_builder_add (&b, "{sv}", "value", g_variant_new_string (h->value));
+        g_variant_builder_close (&b);
+    }
+    return g_variant_builder_end (&b);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 http_call_result (http_plugin_t *p, GVariant *args, GError **error)
 {
@@ -555,7 +587,10 @@ http_call_result (http_plugin_t *p, GVariant *args, GError **error)
     g_variant_dict_insert (&dict, "state", "s", http_state_name (r->state));
     g_variant_dict_insert (&dict, "status", "x", (gint64) r->status);
     g_variant_dict_insert (&dict, "http_version", "x", (gint64) r->http_version);
-    g_variant_dict_insert (&dict, "body_size", "x", (gint64) r->body->len);
+    g_variant_dict_insert (&dict, "body_size", "x", (gint64) r->body->size);
+    if (r->url != NULL)
+        g_variant_dict_insert (&dict, "url", "s", r->url);
+    g_variant_dict_insert (&dict, "redirects", "x", (gint64) r->trace->len);
     g_variant_dict_insert (&dict, "total_ms", "d", r->total_ms);
     if (r->error_kind != NULL)
         g_variant_dict_insert (&dict, "error_kind", "s", r->error_kind);
@@ -573,6 +608,19 @@ http_call_result (http_plugin_t *p, GVariant *args, GError **error)
         g_variant_builder_close (&headers);
     }
     g_variant_dict_insert_value (&dict, "headers", g_variant_builder_end (&headers));
+    g_variant_dict_insert_value (&dict, "trailers", http_headers_variant (r->trailers));
+    g_variant_builder_init (&headers, G_VARIANT_TYPE ("aa{sv}"));
+    for (i = 0; i < r->trace->len; i++)
+    {
+        const http_hop_t *hop = (const http_hop_t *) g_ptr_array_index (r->trace, i);
+
+        g_variant_builder_open (&headers, G_VARIANT_TYPE ("a{sv}"));
+        g_variant_builder_add (&headers, "{sv}", "method", g_variant_new_string (hop->method));
+        g_variant_builder_add (&headers, "{sv}", "url", g_variant_new_string (hop->url));
+        g_variant_builder_add (&headers, "{sv}", "status", g_variant_new_int64 (hop->status));
+        g_variant_builder_close (&headers);
+    }
+    g_variant_dict_insert_value (&dict, "trace", g_variant_builder_end (&headers));
     return g_variant_dict_end (&dict);
 }
 
@@ -585,7 +633,9 @@ http_call_read_body (http_plugin_t *p, GVariant *args, GError **error)
     http_item_t *item = http_item_of (p, args, &session, error);
     gint64 offset = 0, length = HTTP_READ_MAX;
     GVariantDict dict;
-    const GByteArray *body;
+    const http_body_t *body;
+    guint8 *buf;
+    gssize got;
     gsize from, len;
 
     if (item == NULL)
@@ -605,12 +655,20 @@ http_call_read_body (http_plugin_t *p, GVariant *args, GError **error)
     }
 
     body = item->response->body;
-    from = MIN ((gsize) offset, body->len);
-    len = MIN (MIN ((gsize) length, (gsize) HTTP_READ_MAX), body->len - from);
+    from = MIN ((gsize) offset, body->size);
+    len = MIN (MIN ((gsize) length, (gsize) HTTP_READ_MAX), body->size - from);
+    buf = g_malloc (MAX (len, 1));
+    got = http_body_read (body, from, buf, len, error);
+    if (got < 0)
+    {
+        g_free (buf);
+        return NULL;
+    }
     g_variant_dict_init (&dict, NULL);
     g_variant_dict_insert_value (
-        &dict, "data", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, body->data + from, len, 1));
-    g_variant_dict_insert (&dict, "eof", "b", from + len >= body->len);
+        &dict, "data", g_variant_new_fixed_array (G_VARIANT_TYPE_BYTE, buf, (gsize) got, 1));
+    g_variant_dict_insert (&dict, "eof", "b", from + (gsize) got >= body->size);
+    g_free (buf);
     return g_variant_dict_end (&dict);
 }
 
@@ -713,10 +771,10 @@ http_plugin_close (void *plugin_data)
     http_plugin_t *p = (http_plugin_t *) plugin_data;
 
     p->host->service_unregister (p->host, HTTP_SERVICE);
-    // the thread ends first: nothing it gives back is told any more
-    http_worker_free (p->worker);
     g_hash_table_destroy (p->items);
     g_hash_table_destroy (p->sessions);
+    // what the thread gives back is dropped, not told
+    http_worker_free (p->worker);
     g_free (p);
 }
 

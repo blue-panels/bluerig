@@ -46,6 +46,7 @@
 #include "lib/global.h"
 #include "lib/tty/key.h"  // add_select_channel ()
 
+#include "http-redirect.h"
 #include "http-worker.h"
 
 /*** global variables ****************************************************************************/
@@ -70,15 +71,21 @@ typedef struct
     http_request_t *request;  // START
 } http_command_t;
 
-/* A transfer of the thread */
+/* A transfer of the thread: a request and the hops of its redirects */
 typedef struct
 {
     guint64 id;
-    http_request_t *request;
+    http_request_t *request;  // as the hop that runs has it
     CURL *easy;
     struct curl_slist *headers;
     http_response_t *response;
-    const char *limit;  // the limit the response went over, NULL for none
+    struct http_worker_t *worker;
+    gint64 started;
+    gint64 deadline;   // of the whole of it, hops and all: monotonic
+    GHashTable *seen;  // "METHOD URL" of the hops
+    int hops;
+    const char *failed;  // the kind of an error of the plugin's own, NULL for none
+    char *failure;       // and its message
     char error[HTTP_CURL_ERROR_SIZE];
 } http_transfer_t;
 
@@ -90,6 +97,8 @@ struct http_worker_t
 
     int fds[2];  // the thread writes a byte to wake the editor
     GThread *thread;
+    char *spill_dir;         // where large bodies go
+    http_body_kept_t *kept;  // the bytes of the bodies, all of them
 
     // what the lock keeps
     GMutex lock;
@@ -151,19 +160,44 @@ http_worker_command (http_worker_t *worker, http_command_type_t type, guint64 id
 /* The thread */
 /* --------------------------------------------------------------------------------------------- */
 
+/* An error of the plugin's own in a callback of libcurl: the transfer stops there */
+static size_t
+http_transfer_fail (http_transfer_t *t, const char *kind, char *message)
+{
+    if (t->failed == NULL)
+    {
+        t->failed = kind;
+        t->failure = message;
+    }
+    else
+        g_free (message);
+    return 0;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static size_t
 http_transfer_body (char *ptr, size_t size, size_t nmemb, void *userdata)
 {
     http_transfer_t *t = (http_transfer_t *) userdata;
     const size_t len = size * nmemb;
 
+    http_worker_t *worker = t->worker;
+    GError *error = NULL;
+
     // the bytes as they are once decoded: gzip cannot grow past the limit
-    if (len > t->request->max_response_bytes - t->response->body->len)
+    if (len > t->request->max_response_bytes - t->response->body->size)
+        return http_transfer_fail (t, "limit",
+                                   g_strdup ("the body of the response is larger than "
+                                             "max_response_bytes"));
+    if (!http_body_append (t->response->body, ptr, len, worker->spill_dir, &error))
     {
-        t->limit = "the body of the response is larger than max_response_bytes";
-        return 0;
+        const char *kind = error->code == HTTP_BODY_ERROR_LIMIT ? "limit" : "io";
+        char *message = g_strdup (error->message);
+
+        g_error_free (error);
+        return http_transfer_fail (t, kind, message);
     }
-    g_byte_array_append (t->response->body, (const guint8 *) ptr, (guint) len);
     return len;
 }
 
@@ -177,10 +211,7 @@ http_transfer_header (char *ptr, size_t size, size_t nmemb, void *userdata)
 
     t->response->header_bytes += len;
     if (t->response->header_bytes > HTTP_HEADER_BYTES_MAX)
-    {
-        t->limit = "the head of the response is too large";
-        return 0;
-    }
+        return http_transfer_fail (t, "limit", g_strdup ("the head of the response is too large"));
     http_response_header_line (t->response, ptr, len);
     return len;
 }
@@ -247,8 +278,14 @@ http_transfer_setup (const http_curl_t *curl, http_transfer_t *t)
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_PROXY, "");
     // every encoding libcurl knows, the body decoded
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_ACCEPT_ENCODING, "");
-    curl->curl_easy_setopt (easy, HTTP_CURLOPT_TIMEOUT_MS, request->timeout_ms);
-    curl->curl_easy_setopt (easy, HTTP_CURLOPT_CONNECTTIMEOUT_MS, request->connect_timeout_ms);
+    // the time left of the whole request, whatever hop this is
+    {
+        const long left = (long) MAX (1, (t->deadline - g_get_monotonic_time ()) / 1000);
+
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_TIMEOUT_MS, left);
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_CONNECTTIMEOUT_MS,
+                                MIN (left, request->connect_timeout_ms));
+    }
     if (request->http_version != HTTP_CURL_HTTP_VERSION_NONE)
         curl->curl_easy_setopt (easy, HTTP_CURLOPT_HTTP_VERSION, request->http_version);
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_ERRORBUFFER, t->error);
@@ -348,10 +385,11 @@ http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state
     gboolean wake;
 
     response->state = state;
+    response->total_ms = (double) (g_get_monotonic_time () - t->started) / 1000.0;
+    response->url = http_redirect_trace_url (curl, t->request->url);
     if (t->easy != NULL)
     {
         long status = 0, version = 0;
-        double total = 0;
 
         if (curl->curl_easy_getinfo (t->easy, HTTP_CURLINFO_RESPONSE_CODE, &status)
             == HTTP_CURLE_OK)
@@ -363,17 +401,15 @@ http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state
                 : version == HTTP_CURL_HTTP_VERSION_2_0                    ? 20
                 : version == 30                                            ? 30
                                                                            : 0;
-        if (curl->curl_easy_getinfo (t->easy, HTTP_CURLINFO_TOTAL_TIME, &total) == HTTP_CURLE_OK)
-            response->total_ms = total * 1000.0;
     }
     if (state == HTTP_STATE_ERROR)
     {
         const char *message;
 
-        if (t->limit != NULL)
+        if (t->failed != NULL)
         {
-            response->error_kind = "limit";
-            message = t->limit;
+            response->error_kind = t->failed;
+            message = t->failure;
         }
         else
         {
@@ -393,6 +429,8 @@ http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state
     if (t->headers != NULL)
         curl->curl_slist_free_all (t->headers);
     http_request_free (t->request);
+    g_hash_table_destroy (t->seen);
+    g_free (t->failure);
 
     done = g_new (http_done_t, 1);
     done->id = t->id;
@@ -427,8 +465,13 @@ http_worker_begin (http_worker_t *worker, guint64 id, http_request_t *request)
     http_transfer_t *t = g_new0 (http_transfer_t, 1);
 
     t->id = id;
+    t->worker = worker;
     t->request = request;
-    t->response = http_response_new ();
+    t->response = http_response_new (worker->kept);
+    t->started = g_get_monotonic_time ();
+    t->deadline = t->started + (gint64) request->timeout_ms * 1000;
+    t->seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+    g_hash_table_add (t->seen, g_strconcat (request->method, " ", request->url, (char *) NULL));
     g_hash_table_insert (worker->transfers, &t->id, t);
 
     if (!http_transfer_setup (curl, t))
@@ -480,6 +523,119 @@ http_worker_commands (http_worker_t *worker)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The request of the next hop: its method and URL, and without its body when the method has
+   changed */
+static void
+http_transfer_next_request (http_request_t *request, const char *method, const char *url,
+                            gboolean keep_body)
+{
+    char *m = g_strdup (method);
+
+    g_free (request->method);
+    request->method = m;
+    g_free (request->url);
+    request->url = g_strdup (url);
+    if (!keep_body)
+    {
+        guint i = 0;
+
+        if (request->body != NULL)
+            g_bytes_unref (request->body);
+        request->body = NULL;
+        while (i < request->headers->len)
+        {
+            const http_header_t *h =
+                (const http_header_t *) g_ptr_array_index (request->headers, i);
+
+            if (http_redirect_body_header (h->name))
+                g_ptr_array_remove_index (request->headers, i);
+            else
+                i++;
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* A response that has come: the next hop when it is a redirect the rules follow, TRUE then; an
+   error when they do not, TRUE too; FALSE for a response to keep */
+static gboolean
+http_transfer_redirect (http_worker_t *worker, http_transfer_t *t)
+{
+    const http_curl_t *curl = worker->curl;
+    http_request_t *request = t->request;
+    long status = 0;
+    char *location = NULL, *next, *key;
+    const char *refused, *method;
+    gboolean keep_body;
+    http_hop_t *hop;
+
+    if (!request->follow
+        || curl->curl_easy_getinfo (t->easy, HTTP_CURLINFO_RESPONSE_CODE, &status) != HTTP_CURLE_OK
+        || !http_redirect_status (status)
+        || curl->curl_easy_getinfo (t->easy, HTTP_CURLINFO_REDIRECT_URL, &location) != HTTP_CURLE_OK
+        || location == NULL)
+        return FALSE;
+    next = g_strdup (location);  // libcurl's, gone with the handle
+
+    method = http_redirect_method (request->method, status, &keep_body);
+    key = g_strconcat (method, " ", next, (char *) NULL);
+    refused = http_redirect_refused (curl, request->url, next);
+    if (refused != NULL)
+    {
+        char *to = http_redirect_trace_url (curl, next);
+
+        http_transfer_fail (t, "redirect_policy",
+                            g_strdup_printf ("a redirect to %s is not followed: %s", to, refused));
+        g_free (to);
+    }
+    else if (t->hops >= request->max_redirects)
+        http_transfer_fail (t, "redirect_policy",
+                            g_strdup_printf ("more than %d redirects", request->max_redirects));
+    else if (g_hash_table_contains (t->seen, key))
+        http_transfer_fail (t, "redirect_policy", g_strdup ("the redirects go round"));
+    else if (g_get_monotonic_time () >= t->deadline)
+        http_transfer_fail (t, "timeout", g_strdup ("the time of the request is over"));
+    if (t->failed != NULL)
+    {
+        g_free (key);
+        g_free (next);
+        http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
+        return TRUE;
+    }
+
+    // the hop that was, in the trace; then the next one from nothing
+    hop = g_new (http_hop_t, 1);
+    hop->method = g_strdup (request->method);
+    hop->url = http_redirect_trace_url (curl, request->url);
+    hop->status = status;
+    g_ptr_array_add (t->response->trace, hop);
+    t->hops++;
+    g_hash_table_add (t->seen, key);
+
+    (void) curl->curl_multi_remove_handle (worker->multi, t->easy);
+    curl->curl_easy_cleanup (t->easy);
+    t->easy = NULL;
+    if (t->headers != NULL)
+        curl->curl_slist_free_all (t->headers);
+    t->headers = NULL;
+    t->error[0] = '\0';
+    http_response_next_hop (t->response);
+    http_transfer_next_request (request, method, next, keep_body);
+    g_free (next);
+
+    if (!http_transfer_setup (curl, t) || curl->curl_multi_add_handle (worker->multi, t->easy) != 0)
+    {
+        if (t->easy != NULL)
+            curl->curl_easy_cleanup (t->easy);
+        t->easy = NULL;
+        http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
+    }
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 http_worker_finished (http_worker_t *worker)
 {
@@ -499,10 +655,12 @@ http_worker_finished (http_worker_t *worker)
             const CURLcode code = msg->data.result;
 
             (void) curl->curl_easy_getinfo (easy, HTTP_CURLINFO_PRIVATE, &t);
-            if (t != NULL)
-                http_transfer_end (worker, t,
-                                   code == HTTP_CURLE_OK ? HTTP_STATE_COMPLETE : HTTP_STATE_ERROR,
-                                   code);
+            if (t == NULL)
+                continue;
+            if (code != HTTP_CURLE_OK)
+                http_transfer_end (worker, t, HTTP_STATE_ERROR, code);
+            else if (!http_transfer_redirect (worker, t))
+                http_transfer_end (worker, t, HTTP_STATE_COMPLETE, code);
         }
     }
 }
@@ -584,13 +742,16 @@ http_worker_woken (int fd, void *data)
 /* --------------------------------------------------------------------------------------------- */
 
 http_worker_t *
-http_worker_new (const http_curl_t *curl, http_worker_done_fn done, void *data, GError **error)
+http_worker_new (const http_curl_t *curl, const char *spill_dir, gint quota,
+                 http_worker_done_fn done, void *data, GError **error)
 {
     http_worker_t *worker;
     int i;
 
     worker = g_new0 (http_worker_t, 1);
     worker->curl = curl;
+    worker->spill_dir = g_strdup (spill_dir);
+    worker->kept = http_body_kept_new (quota);
     worker->done_fn = done;
     worker->done_data = data;
     worker->fds[0] = worker->fds[1] = -1;
@@ -599,6 +760,8 @@ http_worker_new (const http_curl_t *curl, http_worker_done_fn done, void *data, 
     {
         g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (errno), "pipe: %s",
                      g_strerror (errno));
+        http_body_kept_unref (worker->kept);
+        g_free (worker->spill_dir);
         g_free (worker);
         return NULL;
     }
@@ -614,6 +777,8 @@ http_worker_new (const http_curl_t *curl, http_worker_done_fn done, void *data, 
         g_set_error_literal (error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "curl_multi_init failed");
         close (worker->fds[0]);
         close (worker->fds[1]);
+        http_body_kept_unref (worker->kept);
+        g_free (worker->spill_dir);
         g_free (worker);
         return NULL;
     }
@@ -652,6 +817,8 @@ http_worker_free (http_worker_t *worker)
     g_ptr_array_free (worker->done, TRUE);
     g_hash_table_destroy (worker->transfers);
     g_mutex_clear (&worker->lock);
+    http_body_kept_unref (worker->kept);
+    g_free (worker->spill_dir);
     g_free (worker);
 }
 

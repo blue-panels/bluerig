@@ -76,7 +76,10 @@ http_curl_symbols (void)
         && HTTP_CURL_FUNCTION (curl_multi_setopt) && HTTP_CURL_FUNCTION (curl_multi_add_handle)
         && HTTP_CURL_FUNCTION (curl_multi_remove_handle) && HTTP_CURL_FUNCTION (curl_multi_perform)
         && HTTP_CURL_FUNCTION (curl_multi_poll) && HTTP_CURL_FUNCTION (curl_multi_wakeup)
-        && HTTP_CURL_FUNCTION (curl_multi_info_read) && HTTP_CURL_FUNCTION (curl_multi_cleanup);
+        && HTTP_CURL_FUNCTION (curl_multi_info_read) && HTTP_CURL_FUNCTION (curl_multi_cleanup)
+        && HTTP_CURL_FUNCTION (curl_url) && HTTP_CURL_FUNCTION (curl_url_cleanup)
+        && HTTP_CURL_FUNCTION (curl_url_set) && HTTP_CURL_FUNCTION (curl_url_get)
+        && HTTP_CURL_FUNCTION (curl_free);
 }
 
 /* --------------------------------------------------------------------------------------------- */

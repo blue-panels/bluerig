@@ -35,6 +35,7 @@
 #include "lib/plugin-service.h"
 
 #include "http-curl.h"
+#include "http-redirect.h"
 #include "http-request.h"
 
 /*** global variables ****************************************************************************/
@@ -57,6 +58,7 @@ static const char *const http_request_keys[] = {
     "connect_timeout_ms",
     "max_response_bytes",
     "http_version",
+    "redirect",
     NULL,
 };
 
@@ -78,6 +80,18 @@ http_header_free (gpointer data)
     g_free (header->name);
     g_free (header->value);
     g_free (header);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+http_hop_free (gpointer data)
+{
+    http_hop_t *hop = (http_hop_t *) data;
+
+    g_free (hop->method);
+    g_free (hop->url);
+    g_free (hop);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -309,6 +323,45 @@ http_request_version (http_request_t *request, GVariantDict *dict, GError **erro
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* redirect = { follow = true, max = 10 } */
+static gboolean
+http_request_redirect (http_request_t *request, GVariantDict *dict, GError **error)
+{
+    GVariant *value = g_variant_dict_lookup_value (dict, "redirect", NULL);
+    GVariantDict redirect;
+    GVariantIter iter;
+    const char *key;
+    GVariant *v;
+    gint64 n = request->max_redirects;
+    gboolean ok = TRUE;
+
+    if (value == NULL)
+        return TRUE;
+    if (!g_variant_is_of_type (value, G_VARIANT_TYPE_VARDICT))
+    {
+        g_variant_unref (value);
+        return http_fail (error, "redirect: { follow = true or false, max = n }");
+    }
+    g_variant_iter_init (&iter, value);
+    while (ok && g_variant_iter_next (&iter, "{&sv}", &key, &v))
+    {
+        if (strcmp (key, "follow") != 0 && strcmp (key, "max") != 0)
+            ok = http_fail (error, "redirect: no option %s", key);
+        g_variant_unref (v);
+    }
+    g_variant_dict_init (&redirect, value);
+    if (ok && g_variant_dict_contains (&redirect, "follow")
+        && !g_variant_dict_lookup (&redirect, "follow", "b", &request->follow))
+        ok = http_fail (error, "redirect: follow is true or false");
+    ok = ok && http_limit (&redirect, "max", 0, HTTP_REDIRECTS_MAX, &n, error);
+    request->max_redirects = (int) n;
+    g_variant_dict_clear (&redirect);
+    g_variant_unref (value);
+    return ok;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static gboolean
 http_request_fill (http_request_t *request, GVariant *args, const char *const *skip, GError **error)
 {
@@ -338,6 +391,8 @@ http_request_fill (http_request_t *request, GVariant *args, const char *const *s
              || !http_url_valid (request->url))
         ok = http_fail (error, "url: an absolute http or https URL, no user in it");
     else if (!http_request_version (request, &dict, error))
+        ok = FALSE;
+    else if (!http_request_redirect (request, &dict, error))
         ok = FALSE;
 
     if (ok && (value = g_variant_dict_lookup_value (&dict, "headers", NULL)) != NULL)
@@ -392,6 +447,8 @@ http_request_new (GVariant *args, const char *const *skip, GError **error)
     request->connect_timeout_ms = HTTP_CONNECT_TIMEOUT_MS;
     request->max_response_bytes = HTTP_RESPONSE_BYTES;
     request->http_version = HTTP_CURL_HTTP_VERSION_NONE;
+    request->follow = TRUE;
+    request->max_redirects = HTTP_REDIRECTS_DEFAULT;
 
     if (!http_request_fill (request, args, skip, error))
     {
@@ -458,12 +515,14 @@ http_url_valid (const char *url)
 /* --------------------------------------------------------------------------------------------- */
 
 http_response_t *
-http_response_new (void)
+http_response_new (http_body_kept_t *kept)
 {
     http_response_t *response = g_new0 (http_response_t, 1);
 
     response->headers = g_ptr_array_new_with_free_func (http_header_free);
-    response->body = g_byte_array_new ();
+    response->trailers = g_ptr_array_new_with_free_func (http_header_free);
+    response->trace = g_ptr_array_new_with_free_func (http_hop_free);
+    response->body = http_body_new (kept);
     return response;
 }
 
@@ -475,9 +534,25 @@ http_response_free (http_response_t *response)
     if (response == NULL)
         return;
     g_free (response->error);
+    g_free (response->url);
     g_ptr_array_free (response->headers, TRUE);
-    g_byte_array_free (response->body, TRUE);
+    g_ptr_array_free (response->trailers, TRUE);
+    g_ptr_array_free (response->trace, TRUE);
+    http_body_free (response->body);
     g_free (response);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+void
+http_response_next_hop (http_response_t *response)
+{
+    g_ptr_array_set_size (response->headers, 0);
+    g_ptr_array_set_size (response->trailers, 0);
+    response->head_done = FALSE;
+    response->header_bytes = 0;
+    response->status = 0;
+    http_body_clear (response->body);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -490,13 +565,19 @@ http_response_header_line (http_response_t *response, const char *line, gsize le
 
     while (len != 0 && (line[len - 1] == '\n' || line[len - 1] == '\r'))
         len--;
+    // the end of a head, or of the trailers
     if (len == 0)
+    {
+        response->head_done = TRUE;
         return;
+    }
 
     // a status line: the head of a response, maybe after a 100 Continue
     if (len > 5 && strncmp (line, "HTTP/", 5) == 0)
     {
         g_ptr_array_set_size (response->headers, 0);
+        g_ptr_array_set_size (response->trailers, 0);
+        response->head_done = FALSE;
         return;
     }
     colon = memchr (line, ':', len);
@@ -509,7 +590,7 @@ http_response_header_line (http_response_t *response, const char *line, gsize le
     while (colon < line + len && (*colon == ' ' || *colon == '\t'))
         colon++;
     header->value = http_text_clean (colon, (gsize) (line + len - colon));
-    g_ptr_array_add (response->headers, header);
+    g_ptr_array_add (response->head_done ? response->trailers : response->headers, header);
 }
 
 /* --------------------------------------------------------------------------------------------- */

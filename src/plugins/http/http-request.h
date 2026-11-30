@@ -7,6 +7,8 @@
 
 #include "lib/global.h"
 
+#include "http-body.h"
+
 /*** typedefs(not structures) and defined constants **********************************************/
 
 /* The defaults of a request and their hard limits */
@@ -51,7 +53,17 @@ typedef struct
     long connect_timeout_ms;
     gsize max_response_bytes;
     long http_version;  // HTTP_CURL_HTTP_VERSION_*
+    gboolean follow;    // follow the redirects the rules allow
+    int max_redirects;
 } http_request_t;
+
+/* A hop of a request that was redirected */
+typedef struct
+{
+    char *method;
+    char *url;  // as a trace shows it
+    long status;
+} http_hop_t;
 
 /* What came back */
 typedef struct
@@ -60,11 +72,15 @@ typedef struct
     const char *error_kind;  // static: "dns", "connect", "tls", "timeout", "io", "limit"...
     char *error;             // the message, safe for a terminal, NULL for none
     long status;
-    long http_version;   // 10, 11, 20, 30; 0 when unknown
-    GPtrArray *headers;  // http_header_t, of the last response (no 1xx)
+    long http_version;    // 10, 11, 20, 30; 0 when unknown
+    GPtrArray *headers;   // http_header_t, of the last response (no 1xx)
+    GPtrArray *trailers;  // http_header_t, after the body
+    gboolean head_done;   // the empty line after the head has come
     gsize header_bytes;
-    GByteArray *body;
+    http_body_t *body;
     double total_ms;
+    GPtrArray *trace;  // http_hop_t, the redirects followed
+    char *url;         // the last URL, as a trace shows it
 } http_response_t;
 
 /*** global variables defined in .c file *********************************************************/
@@ -81,10 +97,12 @@ gboolean http_token_valid (const char *name, gsize max);
 /* Whether @url is an absolute http or https URL without user info nor bytes of control */
 gboolean http_url_valid (const char *url);
 
-http_response_t *http_response_new (void);
+http_response_t *http_response_new (http_body_kept_t *kept);
 void http_response_free (http_response_t *response);
+/* Forget the head and the body of a hop that is redirected; the trace stays */
+void http_response_next_hop (http_response_t *response);
 /* Add a line of the head of a response, CR LF at its end or not; a status line starts it
-   again: the head of a 1xx goes away */
+   again: the head of a 1xx goes away.  The lines after the empty one are trailers. */
 void http_response_header_line (http_response_t *response, const char *line, gsize len);
 
 /* The text of @text with what a terminal would act on put as \xNN: what of the network goes into

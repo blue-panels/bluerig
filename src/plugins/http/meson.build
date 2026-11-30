@@ -2,8 +2,10 @@
 # "http" to the scripts; libcurl it loads itself the first time a request starts, so it builds
 # without libcurl and the editor starts without it.
 http_module = shared_module('http',
+  'http-body.c',
   'http-curl.c',
   'http-plugin.c',
+  'http-redirect.c',
   'http-request.c',
   'http-worker.c',
   name_prefix: '',
