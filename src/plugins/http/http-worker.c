@@ -288,6 +288,18 @@ http_transfer_setup (const http_curl_t *curl, http_transfer_t *t)
     }
     if (request->http_version != HTTP_CURL_HTTP_VERSION_NONE)
         curl->curl_easy_setopt (easy, HTTP_CURLOPT_HTTP_VERSION, request->http_version);
+    // the cookies of the session, each with its site: libcurl sends them only there
+    if (request->jar != NULL)
+    {
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_SHARE, request->jar->share);
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_COOKIEFILE, "");
+    }
+    if (request->auth != 0)
+    {
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_HTTPAUTH, request->auth);
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_USERNAME, request->user);
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_PASSWORD, request->password);
+    }
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_ERRORBUFFER, t->error);
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_WRITEFUNCTION,
                             (http_curl_write_fn) http_transfer_body);

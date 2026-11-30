@@ -410,6 +410,140 @@ test_save (void)
     g_free (s);
 }
 
+/* The request /echo of a session, as the server had it */
+static char *
+echo_of (const char *session, const char *extra)
+{
+    char *url = g_strdup_printf ("http://127.0.0.1:%d/echo", server->port);
+    char *text = g_strdup_printf ("{'session': <'%s'>, 'method': <'GET'>, 'url': <'%s'>%s}",
+                                  session, url, extra);
+    GVariant *r = call_ok ("start", g_variant_new_parsed (text));
+    char *id = string_of (r, "id"), *echo;
+    GVariant *data;
+    const char *bytes;
+    gsize len;
+
+    g_variant_unref (r);
+    g_ptr_array_set_size (signals, 0);
+    g_assert_true (wait_signals (1, 10000));
+    r = call_ok ("read_body", id_args (session, id));
+    data = g_variant_lookup_value (r, "data", G_VARIANT_TYPE_BYTESTRING);
+    bytes = g_variant_get_fixed_array (data, &len, 1);
+    echo = g_strndup (bytes, len);
+    g_variant_unref (data);
+    g_variant_unref (r);
+    g_variant_unref (call_ok ("release", id_args (session, id)));
+    g_free (id);
+    g_free (text);
+    g_free (url);
+    return echo;
+}
+
+static void
+test_cookies_auth (void)
+{
+    char *a = open_session (), *b = open_session ();
+    char *url = g_strdup_printf ("http://127.0.0.1:%d/setcookie", server->port);
+    GVariant *r;
+    char *echo, *id;
+
+    // the cookie the server sets goes back in the same session, when the request asks for them
+    r = call_ok ("start",
+                 g_variant_new_parsed ("{'session': <%s>, 'method': <'GET'>, 'url': <%s>, "
+                                       "'cookies': <true>}",
+                                       a, url));
+    id = string_of (r, "id");
+    g_variant_unref (r);
+    g_ptr_array_set_size (signals, 0);
+    g_assert_true (wait_signals (1, 10000));
+    g_variant_unref (call_ok ("release", id_args (a, id)));
+    g_free (id);
+
+    echo = echo_of (a, ", 'cookies': <true>");
+    g_assert_nonnull (strstr (echo, "\r\nCookie: sid=abc\r\n"));
+    g_free (echo);
+    echo = echo_of (a, "");
+    g_assert_null (strstr (echo, "Cookie"));
+    g_free (echo);
+    // not in another session
+    echo = echo_of (b, ", 'cookies': <true>");
+    g_assert_null (strstr (echo, "Cookie"));
+    g_free (echo);
+    // nor once they are cleared
+    g_variant_unref (call_ok ("clear_cookies", g_variant_new_parsed ("{'session': <%s>}", a)));
+    echo = echo_of (a, ", 'cookies': <true>");
+    g_assert_null (strstr (echo, "Cookie"));
+    g_free (echo);
+
+    // auth basic: libcurl sends it
+    echo = echo_of (a, ", 'auth': <{'type': <'basic'>, 'user': <'user'>, 'password': <'pass'>}>");
+    g_assert_nonnull (strstr (echo, "\r\nAuthorization: Basic dXNlcjpwYXNz\r\n"));
+    g_free (echo);
+
+    g_variant_unref (call_ok ("close_session", g_variant_new_parsed ("{'session': <%s>}", a)));
+    g_variant_unref (call_ok ("close_session", g_variant_new_parsed ("{'session': <%s>}", b)));
+    g_free (url);
+    g_free (a);
+    g_free (b);
+}
+
+static void
+test_files (void)
+{
+    char *secrets = g_build_filename (top, "secrets.env", (char *) NULL);
+    char *link = g_build_filename (top, "link.env", (char *) NULL);
+    char *sub = g_build_filename (top, "req", (char *) NULL);
+    char *inner = g_build_filename (sub, "a.bin", (char *) NULL);
+    char *escape = g_build_filename (sub, "out.bin", (char *) NULL);
+    GError *error = NULL;
+    gboolean inside = TRUE;
+    GVariant *r;
+
+    // a file of secrets only when it is the user's alone
+    g_assert_true (g_file_set_contents (secrets, "K=v\n", -1, NULL));
+    g_assert_cmpint (g_chmod (secrets, 0600), ==, 0);
+    r = call_ok ("read_private", g_variant_new_parsed ("{'path': <%s>}", secrets));
+    g_assert_nonnull (r);
+    g_variant_unref (r);
+    g_assert_cmpint (g_chmod (secrets, 0640), ==, 0);
+    g_assert_null (call ("read_private", g_variant_new_parsed ("{'path': <%s>}", secrets), &error));
+    g_assert_true (g_str_has_prefix (error->message, "unsafe"));
+    g_clear_error (&error);
+    g_assert_cmpint (g_chmod (secrets, 0600), ==, 0);
+    g_assert_cmpint (symlink (secrets, link), ==, 0);
+    g_assert_null (call ("read_private", g_variant_new_parsed ("{'path': <%s>}", link), &error));
+    g_assert_true (g_str_has_prefix (error->message, "unsafe"));
+    g_clear_error (&error);
+    g_assert_null (
+        call ("read_private", g_variant_new_parsed ("{'path': <'/nonexistent/x'>}"), &error));
+    g_assert_true (g_str_has_prefix (error->message, "missing"));
+    g_clear_error (&error);
+
+    // where a file a request sends is: a link out of the directory is out
+    g_assert_cmpint (g_mkdir (sub, 0700), ==, 0);
+    g_assert_true (g_file_set_contents (inner, "x", -1, NULL));
+    g_assert_cmpint (symlink (secrets, escape), ==, 0);
+    r = call_ok ("file_info", g_variant_new_parsed ("{'path': <%s>, 'root': <%s>}", inner, sub));
+    g_assert_true (g_variant_lookup (r, "inside", "b", &inside));
+    g_assert_true (inside);
+    g_variant_unref (r);
+    r = call_ok ("file_info", g_variant_new_parsed ("{'path': <%s>, 'root': <%s>}", escape, sub));
+    g_assert_true (g_variant_lookup (r, "inside", "b", &inside));
+    g_assert_false (inside);
+    g_variant_unref (r);
+
+    (void) g_remove (escape);
+    (void) g_remove (inner);
+    (void) g_rmdir (sub);
+    (void) g_remove (link);
+    (void) g_remove (secrets);
+    g_free (escape);
+    g_free (inner);
+    g_free (sub);
+    g_free (link);
+    g_free (secrets);
+}
+
 /* --------------------------------------------------------------------------------------------- */
 
 int
@@ -448,6 +582,8 @@ main (int argc, char **argv)
         g_test_add_func ("/http-service/calls", test_service);
         g_test_add_func ("/http-service/busy", test_busy);
         g_test_add_func ("/http-service/save", test_save);
+        g_test_add_func ("/http-service/cookies-auth", test_cookies_auth);
+        g_test_add_func ("/http-service/files", test_files);
     }
     result = g_test_run ();
 

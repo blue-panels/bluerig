@@ -16,6 +16,7 @@
 typedef void CURL;
 typedef void CURLM;
 typedef void CURLU;
+typedef void CURLSH;
 typedef int CURLcode;
 typedef int CURLMcode;
 typedef gint64 curl_off_t;
@@ -52,6 +53,11 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLOPT_QUICK_EXIT          322
 #define HTTP_CURLOPT_PROTOCOLS           181
 #define HTTP_CURLOPT_REDIR_PROTOCOLS     182
+#define HTTP_CURLOPT_COOKIEFILE          10031
+#define HTTP_CURLOPT_SHARE               10100
+#define HTTP_CURLOPT_HTTPAUTH            107
+#define HTTP_CURLOPT_USERNAME            10173
+#define HTTP_CURLOPT_PASSWORD            10174
 #define HTTP_CURLOPT_POSTFIELDSIZE_LARGE 30120
 
 /* CURLINFO */
@@ -73,6 +79,12 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLUPART_FRAGMENT 9
 #define HTTP_CURLU_DEFAULT_PORT (1U << 0)
 #define HTTP_CURLUE_OK          0
+
+/* CURLAUTH, CURLSHoption, curl_lock_data */
+#define HTTP_CURLAUTH_BASIC        1UL
+#define HTTP_CURLAUTH_DIGEST       2UL
+#define HTTP_CURLSHOPT_SHARE       1
+#define HTTP_CURL_LOCK_DATA_COOKIE 2
 
 /* CURLMoption */
 #define HTTP_CURLMOPT_MAX_TOTAL_CONNECTIONS 13
@@ -178,6 +190,10 @@ typedef struct
     int (*curl_url_set) (CURLU *url, int part, const char *content, unsigned int flags);
     int (*curl_url_get) (const CURLU *url, int part, char **content, unsigned int flags);
     void (*curl_free) (void *p);
+
+    CURLSH *(*curl_share_init) (void);
+    int (*curl_share_setopt) (CURLSH *share, int option, ...);
+    int (*curl_share_cleanup) (CURLSH *share);
 } http_curl_t;
 
 /*** global variables defined in .c file *********************************************************/

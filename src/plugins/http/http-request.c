@@ -59,6 +59,8 @@ static const char *const http_request_keys[] = {
     "max_response_bytes",
     "http_version",
     "redirect",
+    "cookies",
+    "auth",
     NULL,
 };
 
@@ -362,6 +364,38 @@ http_request_redirect (http_request_t *request, GVariantDict *dict, GError **err
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* auth = { type = "digest" or "basic", user = ..., password = ... }: libcurl answers the challenge
+   of the server */
+static gboolean
+http_request_auth (http_request_t *request, GVariantDict *dict, GError **error)
+{
+    GVariant *value = g_variant_dict_lookup_value (dict, "auth", G_VARIANT_TYPE_VARDICT);
+    const char *type = NULL;
+    gboolean ok;
+
+    if (value == NULL)
+        return !g_variant_dict_contains (dict, "auth")
+            || http_fail (error, "auth: { type = ..., user = ..., password = ... }");
+    ok = g_variant_lookup (value, "type", "&s", &type)
+        && g_variant_lookup (value, "user", "s", &request->user)
+        && g_variant_lookup (value, "password", "s", &request->password)
+        && g_variant_n_children (value) == 3;
+    g_variant_unref (value);
+    if (!ok)
+        return http_fail (error, "auth: { type = ..., user = ..., password = ... }");
+    if (strcmp (type, "digest") == 0)
+        request->auth = HTTP_CURLAUTH_DIGEST;
+    else if (strcmp (type, "basic") == 0)
+        request->auth = HTTP_CURLAUTH_BASIC;
+    else
+        return http_fail (error, "auth: digest or basic, not %s", type);
+    if (strchr (request->user, ':') != NULL)
+        return http_fail (error, "auth: a user without a colon");
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static gboolean
 http_request_fill (http_request_t *request, GVariant *args, const char *const *skip, GError **error)
 {
@@ -394,6 +428,11 @@ http_request_fill (http_request_t *request, GVariant *args, const char *const *s
         ok = FALSE;
     else if (!http_request_redirect (request, &dict, error))
         ok = FALSE;
+    else if (!http_request_auth (request, &dict, error))
+        ok = FALSE;
+    else if (g_variant_dict_contains (&dict, "cookies")
+             && !g_variant_dict_lookup (&dict, "cookies", "b", &request->cookies))
+        ok = http_fail (error, "cookies: true or false");
 
     if (ok && (value = g_variant_dict_lookup_value (&dict, "headers", NULL)) != NULL)
     {
@@ -467,10 +506,58 @@ http_request_free (http_request_t *request)
         return;
     g_free (request->method);
     g_free (request->url);
+    g_free (request->user);
+    if (request->password != NULL)
+    {
+        // a secret does not stay in the memory freed
+        memset (request->password, 0, strlen (request->password));
+        g_free (request->password);
+    }
+    http_jar_unref (request->jar);
     g_ptr_array_free (request->headers, TRUE);
     if (request->body != NULL)
         g_bytes_unref (request->body);
     g_free (request);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+http_jar_t *
+http_jar_new (const http_curl_t *curl)
+{
+    http_jar_t *jar;
+    CURLSH *share = curl->curl_share_init ();
+
+    if (share == NULL)
+        return NULL;
+    (void) curl->curl_share_setopt (share, HTTP_CURLSHOPT_SHARE, HTTP_CURL_LOCK_DATA_COOKIE);
+    jar = g_new0 (http_jar_t, 1);
+    jar->curl = curl;
+    jar->share = share;
+    jar->refs = 1;
+    return jar;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+http_jar_t *
+http_jar_ref (http_jar_t *jar)
+{
+    if (jar != NULL)
+        g_atomic_int_inc (&jar->refs);
+    return jar;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+void
+http_jar_unref (http_jar_t *jar)
+{
+    if (jar != NULL && g_atomic_int_dec_and_test (&jar->refs))
+    {
+        (void) jar->curl->curl_share_cleanup (jar->share);
+        g_free (jar);
+    }
 }
 
 /* --------------------------------------------------------------------------------------------- */

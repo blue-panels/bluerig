@@ -1,6 +1,7 @@
 # The checks of a request and the thread of libcurl, against a server of the test on 127.0.0.1;
 # without libcurl only the checks run
 test('http_worker', executable('http_worker', 'http_worker.c', 'test-server.c',
+                               '../../../lib/glibcompat.c',
                                '../../../src/plugins/http/http-body.c',
                                '../../../src/plugins/http/http-curl.c',
                                '../../../src/plugins/http/http-redirect.c',
@@ -15,8 +16,10 @@ if module_symbols_sh.found()
 endif
 # the service as a script calls it: sessions, results, signals, the room for requests
 test('http_service', executable('http_service', 'http_service.c', 'test-server.c',
+                                '../../../lib/glibcompat.c',
                                 '../../../src/plugins/http/http-body.c',
                                 '../../../src/plugins/http/http-curl.c',
+                                '../../../src/plugins/http/http-file.c',
                                 '../../../src/plugins/http/http-plugin.c',
                                 '../../../src/plugins/http/http-redirect.c',
                                 '../../../src/plugins/http/http-request.c',

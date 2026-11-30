@@ -79,7 +79,8 @@ http_curl_symbols (void)
         && HTTP_CURL_FUNCTION (curl_multi_info_read) && HTTP_CURL_FUNCTION (curl_multi_cleanup)
         && HTTP_CURL_FUNCTION (curl_url) && HTTP_CURL_FUNCTION (curl_url_cleanup)
         && HTTP_CURL_FUNCTION (curl_url_set) && HTTP_CURL_FUNCTION (curl_url_get)
-        && HTTP_CURL_FUNCTION (curl_free);
+        && HTTP_CURL_FUNCTION (curl_free) && HTTP_CURL_FUNCTION (curl_share_init)
+        && HTTP_CURL_FUNCTION (curl_share_setopt) && HTTP_CURL_FUNCTION (curl_share_cleanup);
 }
 
 /* --------------------------------------------------------------------------------------------- */

@@ -38,8 +38,15 @@
  *    close_session  session: what runs is cancelled, the results go
  *    start          session, method, url, headers (a list of { name, value }), body (a string,
  *                   bytes or text), timeout_ms, connect_timeout_ms, max_response_bytes,
- *                   http_version ("1.0", "1.1", "2"), redirect ({ follow = true, max = 10 })
- *                   -> id
+ *                   http_version ("1.0", "1.1", "2"), redirect ({ follow = true, max = 10 }),
+ *                   cookies (true: those of the session, each sent to its site only), auth
+ *                   ({ type = "digest" or "basic", user, password }: libcurl answers the
+ *                   challenge) -> id
+ *    clear_cookies  session: the cookies of the session go
+ *    read_private   path -> data: a file of secrets, read only when it is a plain file of the
+ *                   user's, no link, 0600; "missing", "unsafe" (with what to do), "io"
+ *    file_info      path, root -> real (the path, links followed), inside (it is under root,
+ *                   the same way), size: for a script that sends a file, a plain one
  *    cancel         session, id -> accepted; reason (already_finished, unknown_request) when not
  *    result         session, id -> state (pending, complete, error, cancelled), status,
  *                   http_version, headers, trailers, body_size, total_ms, url, redirects,
@@ -79,6 +86,7 @@
 #include "lib/plugin-service.h"
 
 #include "http-curl.h"
+#include "http-file.h"
 #include "http-request.h"
 #include "http-worker.h"
 
@@ -116,6 +124,7 @@ struct http_session_t
 {
     char *token;
     GHashTable *items;  // id -> http_item_t, not owned
+    http_jar_t *jar;    // the cookies, made when a request first asks for them
 };
 
 typedef struct
@@ -146,6 +155,8 @@ static const char *const http_option_keys[] = {
     "max_response_bytes",
     "http_version",
     "redirect",
+    "cookies",
+    "auth",
 };
 
 /* --------------------------------------------------------------------------------------------- */
@@ -172,6 +183,8 @@ http_session_free (gpointer data)
     http_session_t *session = (http_session_t *) data;
 
     g_hash_table_destroy (session->items);
+    // the requests that run keep the jar until they end
+    http_jar_unref (session->jar);
     g_free (session->token);
     g_free (session);
 }
@@ -493,6 +506,12 @@ http_call_start (http_plugin_t *p, GVariant *args, GError **error)
         http_request_free (request);
         return NULL;
     }
+    if (request->cookies)
+    {
+        if (session->jar == NULL)
+            session->jar = http_jar_new (http_curl_load (NULL));
+        request->jar = http_jar_ref (session->jar);
+    }
 
     item = g_new0 (http_item_t, 1);
     item->num = ++p->next;
@@ -721,6 +740,90 @@ http_call_save_body (http_plugin_t *p, GVariant *args, GError **error)
 /* --------------------------------------------------------------------------------------------- */
 
 static GVariant *
+http_call_clear_cookies (http_plugin_t *p, GVariant *args, GError **error)
+{
+    http_session_t *session = http_session_of (p, args, error);
+
+    if (session == NULL)
+        return NULL;
+    // a new jar the next time; the old goes with the last request that has it
+    http_jar_unref (session->jar);
+    session->jar = NULL;
+    return http_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+http_call_read_private (GVariant *args, GError **error)
+{
+    const char *path = NULL;
+    GBytes *bytes;
+    GError *e = NULL;
+    GVariantDict dict;
+
+    if (args == NULL || !g_variant_lookup (args, "path", "&s", &path))
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: path, the file of secrets");
+        return NULL;
+    }
+    bytes = http_file_read_private (path, &e);
+    if (bytes == NULL)
+    {
+        // "missing" is no error for the script: the file is optional
+        g_set_error (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "%s: %s",
+                     e->code == G_FILE_ERROR_NOENT      ? "missing"
+                         : e->code == G_FILE_ERROR_PERM ? "unsafe"
+                                                        : "io",
+                     e->message);
+        g_error_free (e);
+        return NULL;
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert_value (&dict, "data",
+                                 g_variant_new_from_bytes (G_VARIANT_TYPE_BYTESTRING, bytes, TRUE));
+    g_bytes_unref (bytes);
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+http_call_file_info (GVariant *args, GError **error)
+{
+    const char *path = NULL, *root = NULL;
+    gboolean inside = FALSE;
+    gint64 size = 0;
+    GError *e = NULL;
+    GVariantDict dict;
+    char *real;
+
+    if (args == NULL || !g_variant_lookup (args, "path", "&s", &path))
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: path, and root");
+        return NULL;
+    }
+    (void) g_variant_lookup (args, "root", "&s", &root);
+    real = http_file_real (path, root, &inside, &size, &e);
+    if (real == NULL)
+    {
+        g_set_error (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "io: %s", e->message);
+        g_error_free (e);
+        return NULL;
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "real", "s", real);
+    g_variant_dict_insert (&dict, "inside", "b", inside);
+    g_variant_dict_insert (&dict, "size", "x", size);
+    g_free (real);
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
 http_call_release (http_plugin_t *p, GVariant *args, GError **error)
 {
     http_session_t *session;
@@ -772,6 +875,12 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         return http_call_result (p, args, error);
     if (strcmp (method, "read_body") == 0)
         return http_call_read_body (p, args, error);
+    if (strcmp (method, "clear_cookies") == 0)
+        return http_call_clear_cookies (p, args, error);
+    if (strcmp (method, "read_private") == 0)
+        return http_call_read_private (args, error);
+    if (strcmp (method, "file_info") == 0)
+        return http_call_file_info (args, error);
     if (strcmp (method, "save_body") == 0)
         return http_call_save_body (p, args, error);
     if (strcmp (method, "release") == 0)

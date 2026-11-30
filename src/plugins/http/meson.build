@@ -4,6 +4,7 @@
 http_module = shared_module('http',
   'http-body.c',
   'http-curl.c',
+  'http-file.c',
   'http-plugin.c',
   'http-redirect.c',
   'http-request.c',

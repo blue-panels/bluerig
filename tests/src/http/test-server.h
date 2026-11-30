@@ -15,6 +15,7 @@
  *    /hop/N                 302 to /hop/N-1; /hop/0 is 200 "end"
  *    /slowhop/N             as /hop, each after 300 ms
  *    /loop                  302 to /loop
+ *    /setcookie             200, Set-Cookie: sid=abc
  */
 
 #ifndef TESTS_HTTP_TEST_SERVER_H

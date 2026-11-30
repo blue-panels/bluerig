@@ -284,6 +284,15 @@ test_request_checks (void)
                     "max");
     expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'redirect': <{'all': <true>}>}",
                     "no option all");
+    expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'auth': <{'type': <'ntlm'>, "
+                    "'user': <'u'>, 'password': <'p'>}>}",
+                    "digest or basic");
+    expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'auth': <{'type': <'digest'>, "
+                    "'user': <'u:x'>, 'password': <'p'>}>}",
+                    "colon");
+    expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'auth': <{'type': <'digest'>}>}",
+                    "auth");
+    expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'cookies': <'yes'>}", "cookies");
 
     // the key of the caller, headers as Lua gives them, a body of bytes with a zero
     args = g_variant_ref_sink (g_variant_new_parsed (

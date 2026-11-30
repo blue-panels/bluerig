@@ -8,6 +8,7 @@
 #include "lib/global.h"
 
 #include "http-body.h"
+#include "http-curl.h"
 
 /*** typedefs(not structures) and defined constants **********************************************/
 
@@ -42,6 +43,15 @@ typedef struct
     char *value;
 } http_header_t;
 
+/* The cookies of a session: the requests that ask for them share them, as a browser would,
+   each cookie with the site that set it.  Freed by whichever thread lets the last go. */
+typedef struct
+{
+    const http_curl_t *curl;
+    CURLSH *share;
+    gint refs;  // atomic
+} http_jar_t;
+
 /* A request as start takes it, checked, its own copy of everything */
 typedef struct
 {
@@ -55,6 +65,11 @@ typedef struct
     long http_version;  // HTTP_CURL_HTTP_VERSION_*
     gboolean follow;    // follow the redirects the rules allow
     int max_redirects;
+    gboolean cookies;    // the cookies of the session: the caller gives the jar
+    http_jar_t *jar;     // NULL: no cookies
+    unsigned long auth;  // HTTP_CURLAUTH_*, 0 for none: libcurl answers the challenge
+    char *user;
+    char *password;
 } http_request_t;
 
 /* A hop of a request that was redirected */
@@ -91,6 +106,11 @@ typedef struct
    keys @skip names (NULL ended) belong to the caller. */
 http_request_t *http_request_new (GVariant *args, const char *const *skip, GError **error);
 void http_request_free (http_request_t *request);
+
+/* The jar of a session, NULL when libcurl has none */
+http_jar_t *http_jar_new (const http_curl_t *curl);
+http_jar_t *http_jar_ref (http_jar_t *jar);
+void http_jar_unref (http_jar_t *jar);
 
 /* Whether @name is a token of HTTP, as a method and the name of a header are */
 gboolean http_token_valid (const char *name, gsize max);

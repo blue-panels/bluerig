@@ -197,6 +197,8 @@ serve (int fd, const char *method, const char *target, const GString *request)
             g_free (extra);
         }
     }
+    else if (strcmp (target, "/setcookie") == 0)
+        respond_with (fd, 200, "Set-Cookie: sid=abc; Path=/\r\n", "set", 3);
     else if (strcmp (target, "/loop") == 0)
         respond_with (fd, 302, "Location: /loop\r\n", "", 0);
     else
