@@ -1767,6 +1767,40 @@ START_TEST (test_lua_render_json_view)
 }
 END_TEST
 
+/* The reading of .http files by the REST client: tests/lib/lua-checks/httpfile.lua over the
+   lib/ of rest, as it ships */
+START_TEST (test_lua_rest_httpfile)
+{
+    char *source = g_build_filename (TEST_LUA_SCRIPTS_DIR, "rest", "lib", (char *) NULL);
+    char *root = g_build_filename (user_scripts_dir, "httpfile-check", (char *) NULL);
+    char *lib = g_build_filename (root, "lib", (char *) NULL);
+    char *ini_path = g_build_filename (root, "lua.ini", (char *) NULL);
+    char *entry_path = g_build_filename (root, "init.lua", (char *) NULL);
+    char *check = NULL;
+
+    copy_script_tree (source, lib);
+    ck_assert (g_file_get_contents (TEST_LUA_CHECKS_DIR "/httpfile.lua", &check, NULL, NULL));
+    write_file (ini_path,
+                "[Lua]\nid=httpfile-check\napi_version=1\nname=httpfile check\nentry=init.lua\n");
+    write_file (entry_path, check);
+
+    ck_assert_msg (mc_runtime_plugins_load (&error), "Failed to load runtime: %s",
+                   error != NULL ? error->message : "unknown error");
+    ck_assert_msg (runtime_error_count == 0, "the reading of .http failed: %s / %s",
+                   runtime_error_summary != NULL ? runtime_error_summary : "",
+                   runtime_error_details != NULL ? runtime_error_details : "");
+
+    g_free (check);
+    g_free (entry_path);
+    g_free (ini_path);
+    g_free (lib);
+    g_free (root);
+    g_free (source);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The view of XML of the Preview and of the responses of rest: shared modules, as they ship,
    read by a script that checks them */
 START_TEST (test_lua_render_xml_view)
@@ -2391,6 +2425,7 @@ main (void)
     tcase_add_test (tc_core, test_lua_runtime_calls_services);
     tcase_add_test (tc_core, test_lua_render_json_view);
     tcase_add_test (tc_core, test_lua_render_xml_view);
+    tcase_add_test (tc_core, test_lua_rest_httpfile);
     tcase_add_test (tc_core, test_lua_package_settings_are_shown_on_request);
     tcase_add_test (tc_core, test_lua_runtime_loads_the_shipped_editor_scripts);
 

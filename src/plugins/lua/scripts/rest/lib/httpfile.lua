@@ -185,45 +185,107 @@ function M.at(file, line)
             return request
         end
     end
+    -- the empty line after the last end of a line belongs to the last request
+    local last = file.requests[#file.requests]
+    if last ~= nil and line > last.last then
+        return last
+    end
     return nil, "no request at this line"
 end
 
--- text with {{name}} put in from values, once: what a value holds is not
--- looked into again.  nil and the message when a name has no value.
-function M.expand(text, values)
-    local missing
+local B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+-- The bytes of s in base64.
+function M.base64(s)
+    local out = {}
+    for i = 1, #s, 3 do
+        local a, b, c = s:byte(i, i + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        local chars = {}
+        for k = 3, 0, -1 do
+            local v = (n >> (6 * k)) & 63
+            chars[#chars + 1] = B64:sub(v + 1, v + 1)
+        end
+        if c == nil then
+            chars[4] = "="
+        end
+        if b == nil then
+            chars[3] = "="
+        end
+        out[#out + 1] = table.concat(chars)
+    end
+    return table.concat(out)
+end
+
+-- text with {{name}} put in, once: what a value holds is not looked into
+-- again.  lookup(name) gives the value, or nil and why not.  nil and
+-- { message, missing } when a name has no value; missing is the name the
+-- user may give a value for.
+function M.expand(text, lookup)
+    local err
     local out = text:gsub("{{%s*([%w_:%.%-]+)%s*}}", function(name)
-        if missing ~= nil then
+        if err ~= nil then
             return nil
         end
-        if name:find(":", 1, true) ~= nil then
-            missing = "{{" .. name .. "}}: secrets are not read yet"
-            return nil
-        end
-        local value = values[name]
+        local value, why = lookup(name)
         if value == nil then
-            missing = "no value for {{" .. name .. "}}"
+            err = why or { message = "no value for {{" .. name .. "}}", missing = name }
             return nil
         end
         return value
     end)
-    if missing ~= nil then
-        return nil, missing
+    if err ~= nil then
+        return nil, err
     end
     return out
 end
 
--- The request ready for the service: the variables of the file put in.  nil
--- and { line, message } when one is missing.
-function M.resolve(file, request)
-    local values = {}
-    for var, v in pairs(file.vars) do
-        values[var] = v.value
+-- "Basic user:password", or "Basic user password", as base64; a value of
+-- base64 already, a single word, stays.
+local function basic_auth(value)
+    local rest = value:match("^[Bb][Aa][Ss][Ii][Cc]%s+(.+)$")
+    if rest == nil then
+        return value
+    end
+    local user, password = rest:match("^(%S+)%s+(.+)$")
+    if user ~= nil and not user:find(":", 1, true) then
+        rest = user .. ":" .. password
+    elseif not rest:find(":", 1, true) then
+        return value
+    end
+    return "Basic " .. M.base64(rest)
+end
+
+-- The request ready for the service.  The values of {{name}}: the
+-- variables of the file, then opts.session, the values the user gave; and
+-- {{env:NAME}} of the environment by opts.env.  nil and
+-- { line, message, missing } when one is missing.
+function M.resolve(file, request, opts)
+    opts = opts or {}
+    local session = opts.session or {}
+    local function lookup(name)
+        local space, key = name:match("^(%a+):(.+)$")
+        if space == "env" then
+            local value = opts.env ~= nil and opts.env(key) or nil
+            if value == nil then
+                return nil, { message = "the environment has no " .. key }
+            end
+            return value
+        elseif space ~= nil then
+            return nil, { message = "{{" .. name .. "}}: secrets are not read yet" }
+        end
+        if file.vars[name] ~= nil then
+            return file.vars[name].value
+        end
+        return session[name]
+    end
+    local function failed(line, err)
+        return nil, { line = line, message = err.message, missing = err.missing }
     end
 
-    local url, err = M.expand(request.url, values)
+    local url, err = M.expand(request.url, lookup)
     if url == nil then
-        return fail(request.line, err)
+        return failed(request.line, err)
     end
     local out = { method = request.method, url = url, headers = {} }
     if request.version ~= nil then
@@ -231,16 +293,19 @@ function M.resolve(file, request)
     end
     for _, h in ipairs(request.headers) do
         local value
-        value, err = M.expand(h.value, values)
+        value, err = M.expand(h.value, lookup)
         if value == nil then
-            return fail(h.line, err)
+            return failed(h.line, err)
+        end
+        if h.name:lower() == "authorization" then
+            value = basic_auth(value)
         end
         out.headers[#out.headers + 1] = { name = h.name, value = value }
     end
     if request.body ~= nil then
-        out.body, err = M.expand(request.body, values)
+        out.body, err = M.expand(request.body, lookup)
         if out.body == nil then
-            return fail(request.body_line, err)
+            return failed(request.body_line, err)
         end
     end
     return out
