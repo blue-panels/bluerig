@@ -103,3 +103,136 @@ assert(auth[1] == "Basic dXNlcjpwYXNz", auth[1])
 assert(auth[2] == "Basic dXNlcjpwYXNz", auth[2])
 assert(auth[3] == "Basic dXNlcjpwYXNz", auth[3])
 assert(auth[4] == "Bearer abc")
+
+-- directives, files, checks and the values given on
+f = parse(table.concat({
+    "# @name upload",                                 -- 1
+    "# @no-cookie-jar",                               -- 2
+    "// @no-redirect",                                -- 3
+    "POST http://h/up",                               -- 4
+    "Content-Type: multipart/form-data; boundary=B",  -- 5
+    "",                                               -- 6
+    "--B",                                            -- 7
+    "Content-Disposition: form-data; name=f",         -- 8
+    "",                                               -- 9
+    "< ./{{name}}.bin",                               -- 10
+    "--B--",                                          -- 11
+    "",                                               -- 12
+    "?? status == 200",                               -- 13
+    "",                                               -- 14
+    ">> token = json $.token",                        -- 15
+    "?? json $.ok == true",                           -- 16
+}, "\n"))
+r1 = f.requests[1]
+assert(r1.name == "upload" and r1.directives["no-cookie-jar"] ~= nil)
+assert(#r1.checks == 3, #r1.checks)
+assert(r1.checks[1].kind == "check" and r1.checks[1].text == "status == 200" and r1.checks[1].line == 13)
+assert(r1.checks[2].kind == "give" and r1.checks[2].name == "token" and r1.checks[2].text == "json $.token")
+assert(r1.parts ~= nil and #r1.parts == 3, "parts")
+assert(r1.parts[2].file == "./{{name}}.bin" and r1.parts[2].line == 10)
+local asked
+out = assert(hf.resolve(f, r1, {
+    session = { name = "a" },
+    read_file = function(path, line) asked = path .. ":" .. line; return "\0\1bin" end,
+}))
+assert(asked == "./a.bin:10", asked)
+assert(out.body == "--B\nContent-Disposition: form-data; name=f\n\n\0\1bin\n--B--", out.body)
+assert(out.cookies == false and out.redirect.follow == false)
+-- a file that cannot be read: nothing goes
+out, err = hf.resolve(f, r1, { session = { name = "a" }, read_file = function() return nil, "no" end })
+assert(out == nil and err.line == 10 and err.message == "no")
+-- a body that is a file, and nothing else
+f = parse("POST http://h/\n\n< data.json\n")
+out = assert(hf.resolve(f, f.requests[1], { read_file = function() return "{}" end }))
+assert(out.body == "{}" and out.cookies == true, out.body)
+fails("GET http://h/\n\n>> = x\n", 3, ">> name = what")
+-- the checks right under the request line, or its headers: no empty line, no body
+f = parse("GET http://h/\n?? status == 200\n### b\nGET http://h/\nA: 1\n>> t = json $.t\n")
+assert(#f.requests[1].checks == 1 and f.requests[1].body == nil)
+assert(#f.requests[2].headers == 1 and f.requests[2].checks[1].name == "t")
+-- a header of Digest itself is sent as it is
+f = parse('GET http://h/\nAuthorization: Digest username="bob", realm="r", nonce="n"\n')
+out = assert(hf.resolve(f, f.requests[1], {}))
+assert(out.auth == nil and #out.headers == 1, "a Digest header")
+
+-- secrets: sent, never shown; Digest goes to libcurl
+f = parse("GET http://h/?key={{secret:K}}&u={{user}}\nAuthorization: Digest {{user}} {{secret:P}}\n")
+local display
+out, display = hf.resolve(f, f.requests[1], {
+    vars = { user = { value = "bob", secret = false } },
+    secret = function(k) return ({ K = "s3cr3t", P = "pw" })[k] end,
+})
+assert(out.url == "http://h/?key=s3cr3t&u=bob", out.url)
+assert(display.url == "http://h/?key={{secret:K}}&u=bob", display.url)
+assert(#out.headers == 0 and out.auth.type == "digest" and out.auth.user == "bob" and out.auth.password == "pw")
+-- a value of the private file of environments is shown as its name
+f = parse("GET http://h/{{tok}}\n")
+out, display = hf.resolve(f, f.requests[1], { vars = { tok = { value = "T", secret = true } } })
+assert(out.url == "http://h/T" and display.url == "http://h/{{tok}}", display.url)
+-- the file before the environment, the environment before the values typed
+f = parse("@a = file\nGET http://h/{{a}}/{{b}}\n")
+out = assert(hf.resolve(f, f.requests[1], {
+    vars = { a = { value = "env" }, b = { value = "env" } }, session = { b = "typed" },
+}))
+assert(out.url == "http://h/file/env", out.url)
+-- a value typed by the user is never saved: the url shown, of the history, has its {{name}}
+do
+    local typed = parse("GET http://h/{{key}}/items\n")
+    local o, shown = hf.resolve(typed, typed.requests[1], { session = { key = "K1" } })
+    assert(o.url == "http://h/K1/items" and shown.url == "http://h/{{key}}/items", shown.url)
+end
+-- a value given on by a request before wins over the file and the environment
+out = assert(hf.resolve(f, f.requests[1], {
+    vars = { b = { value = "env" } }, given = { a = "given", b = "given" },
+}))
+assert(out.url == "http://h/given/given", out.url)
+
+-- the checks of a response
+local ck = require("checks")
+local resp = {
+    status = 201, ms = 42.4,
+    headers = { { name = "Content-Type", value = "application/json" } },
+    body = '{"id": 7, "name": "Al\\u00e9", "items": [{"v": true}, {"v": null}], "s": "a\\"b"}',
+}
+local function holds(text)
+    local ok, why = ck.check(resp, text)
+    assert(ok, text .. ": " .. tostring(why))
+end
+local function fails_check(text, what)
+    local ok, why = ck.check(resp, text)
+    assert(not ok and tostring(why):find(what, 1, true), text .. ": " .. tostring(why))
+end
+holds("status == 201")
+holds("status >= 200")
+holds("status < 300")
+holds("duration < 100")
+holds("header content-type contains json")
+holds("header Content-Type exists")
+holds("json $.id == 7")
+holds("json $.name == \"Al\195\169\"")
+holds("json $.items[0].v == true")
+holds("json $.items[1].v == null")
+holds("json $.items exists")
+holds("json $.s == a\"b")
+holds("json $.name matches ^Al")
+holds("body contains \"id\"")
+fails_check("status == 200", "it is 201")
+fails_check("header etag exists", "no header etag")
+fails_check("json $.nothing == 1", "no nothing")
+fails_check("json $.items[5] exists", "no [5]")
+fails_check("status ~ 1", "no operator")
+fails_check("json $.name < 3", "not numbers")
+assert(ck.give(resp, "json $.id") == "7")
+assert(ck.give(resp, "header content-type") == "application/json")
+assert(select(2, ck.give({ body = "<x/>", headers = {} }, "json $.a")) == "the body is not JSON")
+
+-- secrets.env and the environments
+local env = assert(ck.parse_env(
+    "# comment\nA=1\r\nB = two words \n\nC=x=y\nexport D=d\nE=\"q v\"\nF='s'\nexport=1\nG=\"$H\"\n"))
+assert(env.A == "1" and env.B == "two words" and env.C == "x=y", env.B)
+assert(env.D == "d" and env.E == "q v" and env.F == "s" and env.export == "1", env.E)
+assert(env.G == "$H", "nothing is expanded")
+assert(select(2, ck.parse_env("A=1\nnot a line\n")).line == 2)
+local envs = assert(ck.parse_environments('{"dev": {"host": "h", "port": 80}, "prod": {"host": "p"}}'))
+assert(envs.dev.host == "h" and envs.dev.port == "80" and envs.prod.host == "p")
+assert(ck.parse_environments("{") == nil)

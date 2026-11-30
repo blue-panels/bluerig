@@ -1779,6 +1779,8 @@ START_TEST (test_lua_rest_httpfile)
     char *check = NULL;
 
     copy_script_tree (source, lib);
+    // checks reads JSON with the shared modules
+    copy_script_tree (TEST_LUA_MODULES_DIR, user_modules_dir);
     ck_assert (g_file_get_contents (TEST_LUA_CHECKS_DIR "/httpfile.lua", &check, NULL, NULL));
     write_file (ini_path,
                 "[Lua]\nid=httpfile-check\napi_version=1\nname=httpfile check\nentry=init.lua\n");

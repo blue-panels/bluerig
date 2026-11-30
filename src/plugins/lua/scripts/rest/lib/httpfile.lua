@@ -18,6 +18,13 @@
 -- lines that start with # or //; the headers follow it up to an empty line,
 -- and the rest up to the next "###" is the body, its bytes as they are, the
 -- empty lines at its end left out.  The file is never changed.
+--
+-- A line "< path" of the body is the content of that file there, as the
+-- REST clients have it: a body of a file, a part of multipart/form-data.
+-- The lines "?? ..." and ">> name = ..." at the end of a request are its
+-- checks and the values it gives the requests after it.  A comment
+-- "# @no-cookie-jar", "# @no-redirect" or "# @name NAME" before the request
+-- line is a directive.
 
 local M = {}
 
@@ -60,11 +67,19 @@ end
 local function parse_block(lines, first, last, name, vars)
     local i = first
     local request
+    local directives = {}
 
     -- the variables and the comments, up to the request line
     while i <= last do
         local line = strip_end(lines[i])
-        if is_blank(line) or is_comment(line) then
+        local directive, arg = line:match("^%s*[#/]+%s*@([%a][%w%-]*)%s*(.-)%s*$")
+        if directive ~= nil then
+            directives[directive] = arg
+            if directive == "name" and arg ~= "" then
+                name = arg
+            end
+            i = i + 1
+        elseif is_blank(line) or is_comment(line) then
             i = i + 1
         elseif line:sub(1, 1) == "@" then
             local var, value = line:match("^@([%a_][%w_]*)%s*=%s*(.-)%s*$")
@@ -95,13 +110,17 @@ local function parse_block(lines, first, last, name, vars)
     request = {
         name = name, first = first, last = last, line = i,
         method = method, url = url, version = version ~= "" and version:sub(6) or nil,
-        headers = {},
+        headers = {}, directives = directives, checks = {},
     }
 
     -- the headers, up to an empty line
     i = i + 1
     while i <= last do
         line = strip_end(lines[i])
+        -- the checks right after the headers: no body, no empty line before them
+        if line:match("^%?%?%s") or line:match("^>>%s") then
+            break
+        end
         if is_blank(line) then
             i = i + 1
             break
@@ -116,15 +135,65 @@ local function parse_block(lines, first, last, name, vars)
         i = i + 1
     end
 
-    -- the body, as it is, without the empty lines at its end
+    -- the checks and the values given on, at the end, empty lines among them
     local stop = last
-    while stop >= i and is_blank(lines[stop]) do
-        stop = stop - 1
+    local tail = {}
+    while stop >= i do
+        local text = strip_end(lines[stop])
+        if is_blank(text) then
+            stop = stop - 1
+        elseif text:match("^%?%?%s") or text:match("^>>%s") then
+            table.insert(tail, 1, { line = stop, text = text })
+            stop = stop - 1
+        else
+            break
+        end
     end
+    for _, t in ipairs(tail) do
+        if t.text:sub(1, 2) == "??" then
+            request.checks[#request.checks + 1] =
+                { kind = "check", line = t.line, text = t.text:sub(3):match("^%s*(.-)%s*$") }
+        else
+            local var, what = t.text:match("^>>%s*([%a_][%w_]*)%s*=%s*(.-)%s*$")
+            if var == nil then
+                return fail(t.line, "a value given on is >> name = what")
+            end
+            request.checks[#request.checks + 1] = { kind = "give", line = t.line, name = var, text = what }
+        end
+    end
+
+    -- the body, as it is, without the empty lines at its end; "< path" lines are files
     if stop >= i then
         local body = table.concat(lines, "", i, stop)
         request.body = body:gsub("\r?\n$", "")
         request.body_line = i
+        local parts, text = {}, {}
+        for k = i, stop do
+            local path = strip_end(lines[k]):match("^<%s+(.-)%s*$")
+            if path ~= nil and path ~= "" then
+                if #text > 0 then
+                    parts[#parts + 1] = { text = table.concat(text) }
+                    text = {}
+                end
+                parts[#parts + 1] = { file = path, line = k }
+                -- the end of the line follows the content of the file
+                local ending = lines[k]:match("\r?\n$")
+                if ending ~= nil and k < stop then
+                    text[#text + 1] = ending
+                end
+            else
+                text[#text + 1] = k < stop and lines[k] or (lines[k]:gsub("\r?\n$", ""))
+            end
+        end
+        if #text > 0 then
+            parts[#parts + 1] = { text = table.concat(text) }
+        end
+        for _, part in ipairs(parts) do
+            if part.file ~= nil then
+                request.parts = parts
+                break
+            end
+        end
     end
     return request
 end
@@ -256,13 +325,23 @@ local function basic_auth(value)
     return "Basic " .. M.base64(rest)
 end
 
--- The request ready for the service.  The values of {{name}}: the
--- variables of the file, then opts.session, the values the user gave; and
--- {{env:NAME}} of the environment by opts.env.  nil and
--- { line, message, missing } when one is missing.
+-- The request ready for the service, and what may be shown of it.
+--
+-- The values of {{name}}: those given on by the requests before, opts.given,
+-- then the variables of the file, then those of the environment chosen,
+-- opts.vars ({ name = { value, secret } }), then opts.session, the values
+-- the user gave; {{env:NAME}} of the process by
+-- opts.env (a function), {{secret:NAME}} by opts.secret (a function giving
+-- the value, or nil and why not).  opts.read_file (path, line) gives the
+-- bytes of a "< path" line, or nil and why not.
+--
+-- Returns the arguments of start, and { url } as the user may see it: the
+-- secrets in it as their {{names}}.  nil and { line, message, missing } when
+-- something is missing; missing is a name the user may give a value for.
 function M.resolve(file, request, opts)
     opts = opts or {}
     local session = opts.session or {}
+    local vars = opts.vars or {}
     local function lookup(name)
         local space, key = name:match("^(%a+):(.+)$")
         if space == "env" then
@@ -270,14 +349,41 @@ function M.resolve(file, request, opts)
             if value == nil then
                 return nil, { message = "the environment has no " .. key }
             end
-            return value
+            return value, false
+        elseif space == "secret" then
+            if opts.secret == nil then
+                return nil, { message = "{{" .. name .. "}}: no file of secrets" }
+            end
+            local value, why = opts.secret(key)
+            if value == nil then
+                return nil, { message = why or ("no secret " .. key) }
+            end
+            return value, true
         elseif space ~= nil then
-            return nil, { message = "{{" .. name .. "}}: secrets are not read yet" }
+            return nil, { message = "{{" .. name .. "}}: no such kind of value" }
+        end
+        -- a value given on by a request before, ">> name = ...", wins
+        if opts.given ~= nil and opts.given[name] ~= nil then
+            return opts.given[name], false
         end
         if file.vars[name] ~= nil then
-            return file.vars[name].value
+            return file.vars[name].value, false
         end
-        return session[name]
+        if vars[name] ~= nil then
+            return vars[name].value, vars[name].secret
+        end
+        -- asked of the user, never saved: shown as its {{name}}, as a secret is
+        if session[name] ~= nil then
+            return session[name], true
+        end
+        return nil
+    end
+    local function shown(name)
+        local value, secret = lookup(name)
+        if value ~= nil and secret then
+            return "{{" .. name .. "}}"
+        end
+        return value, secret
     end
     local function failed(line, err)
         return nil, { line = line, message = err.message, missing = err.missing }
@@ -287,9 +393,14 @@ function M.resolve(file, request, opts)
     if url == nil then
         return failed(request.line, err)
     end
+    local display = { url = (M.expand(request.url, shown)) }
     local out = { method = request.method, url = url, headers = {} }
     if request.version ~= nil then
         out.http_version = request.version
+    end
+    out.cookies = request.directives == nil or request.directives["no-cookie-jar"] == nil
+    if request.directives ~= nil and request.directives["no-redirect"] ~= nil then
+        out.redirect = { follow = false }
     end
     for _, h in ipairs(request.headers) do
         local value
@@ -297,18 +408,53 @@ function M.resolve(file, request, opts)
         if value == nil then
             return failed(h.line, err)
         end
+        local digest_user, digest_password
         if h.name:lower() == "authorization" then
+            -- "Digest user password", two words; a header of Digest itself stays as it is
+            digest_user, digest_password = value:match("^[Dd][Ii][Gg][Ee][Ss][Tt]%s+([^%s=,]+)%s+([^%s=,]+)%s*$")
             value = basic_auth(value)
         end
-        out.headers[#out.headers + 1] = { name = h.name, value = value }
+        if digest_user ~= nil then
+            -- libcurl answers the challenge of the server
+            out.auth = { type = "digest", user = digest_user, password = digest_password }
+        else
+            out.headers[#out.headers + 1] = { name = h.name, value = value }
+        end
     end
-    if request.body ~= nil then
+    if request.parts ~= nil then
+        local body = {}
+        for _, part in ipairs(request.parts) do
+            local piece
+            if part.file ~= nil then
+                local path
+                path, err = M.expand(part.file, lookup)
+                if path == nil then
+                    return failed(part.line, err)
+                end
+                if opts.read_file == nil then
+                    return failed(part.line, { message = "no files are read here" })
+                end
+                local why
+                piece, why = opts.read_file(path, part.line)
+                if piece == nil then
+                    return failed(part.line, { message = why or ("cannot read " .. path) })
+                end
+            else
+                piece, err = M.expand(part.text, lookup)
+                if piece == nil then
+                    return failed(request.body_line, err)
+                end
+            end
+            body[#body + 1] = piece
+        end
+        out.body = table.concat(body)
+    elseif request.body ~= nil then
         out.body, err = M.expand(request.body, lookup)
         if out.body == nil then
             return failed(request.body_line, err)
         end
     end
-    return out
+    return out, display
 end
 
 return M

@@ -4,11 +4,24 @@
 -- response another way: formatted, raw, the head only.  The transfer is the
 -- http plugin's, in a thread of its own: the editor goes on meanwhile.
 --
--- A {{name}} without a variable in the file is asked for once and kept for
--- the session, never written anywhere; {{env:NAME}} is a variable of the
--- environment.  "Authorization: Basic user:password" goes as base64.
+-- The values of {{name}}: the variables of the file, those of the
+-- environment chosen in http-client.env.json and http-client.private.env.json
+-- beside the file, then the values asked of the user, once, kept for the
+-- session and never written anywhere.  {{env:NAME}} is a variable of the
+-- process, {{secret:NAME}} one of secrets.env (or .env) beside the file,
+-- read only when it is the user's alone; the secrets are never shown.
+-- "Authorization: Basic user:password" goes as base64, "Digest user
+-- password" is answered by libcurl.  "< path" in a body sends a file of the
+-- directory of the .http file; one elsewhere is asked for.
+--
+-- "?? status == 200" at the end of a request checks its response, ">> token
+-- = json $.token" gives a value to the requests after it.  Command > Run
+-- HTTP requests sends those of the file one after the other and tells how
+-- their checks went.  The requests sent are kept in a history: no bodies, no
+-- queries, no secrets.
 
 local httpfile = require("httpfile")
+local checks = require("checks")
 
 local http = mc.service("http")
 local viewer = mc.service("viewer")
@@ -21,17 +34,25 @@ local xmlview_ok, xmlview = pcall(require, "xmlview")
 local TITLE = "REST"
 local MAX_BODY = 16 * 1024 * 1024
 local CHUNK = 64 * 1024
-local MAX_ASKED = 16   -- the values asked for one request, at most
+local MAX_ASKED = 16      -- the values asked for one request, at most
+local HISTORY_MAX = 500   -- the lines of the history kept
 
 -- The ways to show a response, in the order Shift-F5 goes through them.
 local VIEWS = { "formatted", "raw", "head" }
 
 local session = nil   -- the token of our session of the service
-local current = nil   -- { id, label, dir }: the request that runs
-local shown = nil     -- { id, label, dir, result, body }: the response in the window
+local current = nil   -- { id, label, dir, request, path }: the request that runs
+local shown = nil     -- { id, label, dir, result, body, verdicts }: the response in the window
 local view = 1        -- the index in VIEWS
 local window = nil    -- the id of the window of the viewer with the response
-local values = {}     -- the values the user gave for {{name}}, for the session
+local report = nil    -- the id of the window of the report of a run
+local values = {}     -- the values the user gave for {{name}}
+local given = {}      -- the values given on by ">> name = ..." of the requests before
+local environment = nil  -- the name of the environment chosen
+local allowed = {}    -- the files out of their directory the user let go, by real path
+local warned = {}     -- the files of secrets told to be in git
+local run = nil       -- { queue, file, dir, path, results }: the requests of a file, in turn
+local history_file = nil
 
 ------------------------------------------------------------------------
 
@@ -104,6 +125,232 @@ local function read_body(id, size)
     end
     return table.concat(parts)
 end
+
+
+------------------------------------------------------------------------
+-- The files beside a .http file
+
+local function shell_quote(s)
+    return "'" .. s:gsub("'", "'\\''") .. "'"
+end
+
+-- A file of secrets in git is told of once: .gitignore does not take it out
+local function warn_if_tracked(dir, name)
+    local path = dir .. "/" .. name
+    if warned[path] or mc.process == nil then
+        return
+    end
+    warned[path] = true
+    local r = mc.process.run {
+        command = "git -C " .. shell_quote(dir) .. " ls-files --error-unmatch -- "
+            .. shell_quote(name) .. " >/dev/null 2>&1",
+        max_output = 1024,
+    }
+    if r ~= nil and r.exit_code == 0 then
+        mc.ui.message(TITLE, path .. " is in git: its secrets go with every push.\n"
+            .. "git rm --cached it, and keep it in .gitignore.")
+    end
+end
+
+-- A file of the user's alone: its text, nil when it is not there, or nil and why
+local function read_private(dir, name)
+    local r, err = http:call("read_private", { path = dir .. "/" .. name })
+    if r == nil then
+        if tostring(err):match("^missing") then
+            return nil
+        end
+        return nil, tostring(err)
+    end
+    warn_if_tracked(dir, name)
+    return r.data
+end
+
+local function read_text(path)
+    local f = io.open(path, "rb")
+    if f == nil then
+        return nil
+    end
+    local text = f:read("a")
+    f:close()
+    return text
+end
+
+-- The secrets of secrets.env, or .env: { KEY = value }, or nil and why
+local function secrets_of(dir)
+    for _, name in ipairs({ "secrets.env", ".env" }) do
+        local text, err = read_private(dir, name)
+        if err ~= nil then
+            return nil, err
+        end
+        if text ~= nil then
+            local values_of, perr = checks.parse_env(text)
+            if values_of == nil then
+                return nil, string.format("%s/%s, line %d: %s", dir, name, perr.line, perr.message)
+            end
+            return values_of
+        end
+    end
+    return {}
+end
+
+-- The environments beside the file: { name = { var = { value, secret } } }, or nil and why
+local function environments_of(dir)
+    local all = {}
+    local function merge(text, file, secret)
+        local envs, err = checks.parse_environments(text)
+        if envs == nil then
+            return nil, file .. ": " .. err
+        end
+        for name, vars in pairs(envs) do
+            all[name] = all[name] or {}
+            for var, value in pairs(vars) do
+                all[name][var] = { value = value, secret = secret }
+            end
+        end
+        return true
+    end
+    local text = read_text(dir .. "/http-client.env.json")
+    if text ~= nil then
+        local ok, err = merge(text, "http-client.env.json", false)
+        if not ok then
+            return nil, err
+        end
+    end
+    local private, err = read_private(dir, "http-client.private.env.json")
+    if err ~= nil then
+        return nil, err
+    end
+    if private ~= nil then
+        local ok, merr = merge(private, "http-client.private.env.json", true)
+        if not ok then
+            return nil, merr
+        end
+    end
+    return all
+end
+
+-- The bytes of a "< path" line: a file of the directory, or one the user lets go
+local function file_reader(dir)
+    return function(path, line)
+        local full = path:sub(1, 1) == "/" and path or (dir .. "/" .. path)
+        local info, err = http:call("file_info", { path = full, root = dir })
+        if info == nil then
+            return nil, tostring(err)
+        end
+        if info.size > MAX_BODY then
+            return nil, string.format("%s is larger than %d bytes", path, MAX_BODY)
+        end
+        if not info.inside and not allowed[info.real] then
+            local r = mc.ui.dialog {
+                title = TITLE,
+                controls = {
+                    { type = "label", text = string.format("Line %d sends %s,", line, info.real) },
+                    { type = "label", text = "a file out of the directory of the requests. Send it?" },
+                    { type = "hbox", expand_x = true, controls = {
+                        { type = "spacer", expand_x = true },
+                        { id = "send", type = "button", label = "&Send" },
+                        { id = "no", type = "button", label = "&Cancel", default = true, cancel = true },
+                    } },
+                },
+            }
+            if r == nil or r.button ~= "send" then
+                return nil, "not sent: " .. info.real
+            end
+            allowed[info.real] = true
+        end
+        local bytes = read_text(info.real)
+        if bytes == nil then
+            return nil, "cannot read " .. info.real
+        end
+        return bytes
+    end
+end
+
+------------------------------------------------------------------------
+-- The history: a line a request, tab between the fields
+
+local function history_add(entry)
+    if history_file == nil then
+        return
+    end
+    local f = io.open(history_file, "a")
+    if f == nil then
+        return
+    end
+    f:write(table.concat(entry, "\t"), "\n")
+    f:close()
+    -- now and then the oldest go
+    local text = read_text(history_file) or ""
+    local lines = {}
+    for line in text:gmatch("[^\n]+") do
+        lines[#lines + 1] = line
+    end
+    if #lines > HISTORY_MAX + HISTORY_MAX // 5 then
+        f = io.open(history_file, "w")
+        if f ~= nil then
+            f:write(table.concat(lines, "\n", #lines - HISTORY_MAX + 1), "\n")
+            f:close()
+        end
+    end
+end
+
+-- A URL without its query, as the history keeps it
+local function without_query(url)
+    local bare, rest = url:match("^([^?#]*)(.*)$")
+    if rest ~= "" then
+        return bare .. "?..."
+    end
+    return bare
+end
+
+------------------------------------------------------------------------
+-- The checks of a response
+
+-- The verdicts of the checks of a request: { { line, text, ok, why } },
+-- and the values it gives on, put among the values
+local function judge(request, result, body)
+    local verdicts = {}
+    if request == nil or #request.checks == 0 or result.state ~= "complete" then
+        return verdicts
+    end
+    local response = { status = result.status, headers = result.headers,
+                       body = body, ms = result.total_ms or 0 }
+    for _, c in ipairs(request.checks) do
+        if c.kind == "check" then
+            local ok, why = checks.check(response, c.text)
+            verdicts[#verdicts + 1] = { line = c.line, text = "?? " .. c.text, ok = ok, why = why }
+        else
+            local value, why = checks.give(response, c.text)
+            if value ~= nil then
+                given[c.name] = value
+            end
+            verdicts[#verdicts + 1] = { line = c.line, text = ">> " .. c.name .. " = " .. c.text,
+                                        ok = value ~= nil, why = why }
+        end
+    end
+    return verdicts
+end
+
+local function verdict_lines(verdicts, lines)
+    if #verdicts == 0 then
+        return
+    end
+    local failed = 0
+    for _, v in ipairs(verdicts) do
+        if not v.ok then
+            failed = failed + 1
+        end
+    end
+    lines[#lines + 1] = string.format("Checks: %d passed, %d failed", #verdicts - failed, failed)
+    for _, v in ipairs(verdicts) do
+        lines[#lines + 1] = string.format("  %s  line %d: %s%s", v.ok and "ok  " or "FAIL", v.line,
+            v.text, v.ok and "" or ("  (" .. tostring(v.why) .. ")"))
+    end
+    lines[#lines + 1] = ""
+end
+
+------------------------------------------------------------------------
+-- The window of the response
 
 local function window_width()
     if window ~= nil then
@@ -212,13 +459,17 @@ local function render()
     end
     lines[#lines + 1] = shown.label
     -- the redirects followed, and where the last one went
+    -- the URLs of the plugin are the real ones: one with a secret is not shown
     for _, hop in ipairs(result.trace or {}) do
-        lines[#lines + 1] = string.format("  %d  %s %s", hop.status, hop.method, hop.url)
+        lines[#lines + 1] = string.format("  %d  %s %s", hop.status, hop.method,
+            shown.masked and "(a URL with a secret)" or hop.url)
     end
-    if (result.redirects or 0) > 0 and result.url ~= nil then
+    if (result.redirects or 0) > 0 and result.url ~= nil and not shown.masked then
         lines[#lines + 1] = "  ->  " .. result.url
     end
     lines[#lines + 1] = ""
+    -- the checks apart from the response they judge
+    verdict_lines(shown.verdicts or {}, lines)
 
     -- a response came, whole or not: a redirect not followed is read too
     if result.state ~= "cancelled" and (result.status or 0) > 0 then
@@ -254,47 +505,8 @@ end
 
 ------------------------------------------------------------------------
 
-http:on("finished", function(args)
-    if current == nil or args.id ~= current.id then
-        -- an old one of ours, replaced by a newer; or of another script
-        release(args.id)
-        return
-    end
-    local done = current
-    current = nil
-
-    local result, err = http:call("result", { session = session, id = done.id })
-    if result == nil then
-        mc.ui.status(TITLE .. ": " .. tostring(err))
-        release(done.id)
-        return
-    end
-    local body, body_err
-    if result.state ~= "cancelled" and (result.status or 0) > 0 then
-        body, body_err = read_body(done.id, result.body_size)
-    end
-    -- the response before goes: one is kept, for the window and to be saved
-    if shown ~= nil then
-        release(shown.id)
-    end
-    shown = { id = done.id, label = done.label, dir = done.dir, result = result,
-              body = body, error = body_err }
-    render()
-    mc.ui.status("")
-end)
-
-viewer:on("closed", function(args)
-    if args.id == window then
-        window = nil
-    end
-end)
-
-mc.on("shutdown", function()
-    if session ~= nil then
-        http:call("close_session", { session = session })
-        session = nil
-    end
-end)
+------------------------------------------------------------------------
+-- Sending
 
 -- A value for {{name}}, asked of the user; nil when the user does not give one.
 local function ask_value(name, line)
@@ -318,60 +530,266 @@ local function ask_value(name, line)
     return r.values.value
 end
 
-local function send(editor)
-    local text, err = editor:text()
-    if text == nil then
-        mc.ui.message(TITLE, tostring(err))
-        return
+-- The arguments of start for a request of a file, asking for what is
+-- missing; nil and the message to show when it cannot go
+local function prepare(file, request, dir)
+    local secrets, serr = nil, nil
+    local function secret(key)
+        if secrets == nil and serr == nil then
+            secrets, serr = secrets_of(dir)
+        end
+        if secrets == nil then
+            return nil, serr
+        end
+        if secrets[key] == nil then
+            return nil, "no " .. key .. " in secrets.env beside the file"
+        end
+        return secrets[key]
     end
-    local line = editor:cursor()
+    local vars = {}
+    if environment ~= nil then
+        local envs, eerr = environments_of(dir)
+        if envs == nil then
+            return nil, eerr
+        end
+        if envs[environment] == nil then
+            return nil, "no environment " .. environment .. " beside the file"
+        end
+        vars = envs[environment]
+    end
 
-    local file, perr = httpfile.parse(text)
-    if file == nil then
-        mc.ui.message(TITLE, string.format("Line %d: %s", perr.line, perr.message))
-        return
-    end
-    local request, aerr = httpfile.at(file, line)
-    if request == nil then
-        mc.ui.status(TITLE .. ": " .. aerr)
-        return
-    end
-
-    local spec, rerr
+    local spec, display, rerr
     for _ = 1, MAX_ASKED do
-        spec, rerr = httpfile.resolve(file, request, { session = values, env = os.getenv })
-        if spec ~= nil or rerr.missing == nil then
+        spec, display = httpfile.resolve(file, request, {
+            session = values, given = given, vars = vars, env = os.getenv, secret = secret,
+            read_file = file_reader(dir),
+        })
+        if spec ~= nil then
+            return spec, display
+        end
+        rerr = display
+        if rerr.missing == nil then
             break
         end
         local value = ask_value(rerr.missing, rerr.line)
         if value == nil then
-            return
+            return nil, nil
         end
         values[rerr.missing] = value
     end
-    if spec == nil then
-        mc.ui.message(TITLE, string.format("Line %d: %s", rerr.line, rerr.message))
-        return
-    end
+    return nil, string.format("Line %d: %s", rerr.line, rerr.message)
+end
 
+-- Start a request; the table that waits for its end, or nil and the message
+local function start(file, request, dir, path)
+    local spec, display = prepare(file, request, dir)
+    if spec == nil then
+        return nil, display
+    end
     local token, serr = open_session()
     if token == nil then
-        mc.ui.message(TITLE, "The http plugin: " .. tostring(serr))
-        return
+        return nil, "The http plugin: " .. tostring(serr)
     end
     spec.session = token
-    local r, start_err = http:call("start", spec)
+    local r, err = http:call("start", spec)
     if r == nil then
-        mc.ui.message(TITLE, tostring(start_err))
+        return nil, tostring(err)
+    end
+    return {
+        id = r.id, label = request.method .. " " .. display.url, dir = dir,
+        request = request, path = path, display = display,
+    }
+end
+
+local function dir_of(path)
+    return path ~= nil and path:match("^(.*)/[^/]*$") or (os.getenv("PWD") or ".")
+end
+
+-- The file of a .http window, read; nil when it does not read, told
+local function read_file_of(editor)
+    local text, err = editor:text()
+    if text == nil then
+        mc.ui.message(TITLE, tostring(err))
+        return nil
+    end
+    local file, perr = httpfile.parse(text)
+    if file == nil then
+        mc.ui.message(TITLE, string.format("Line %d: %s", perr.line, perr.message))
+        return nil
+    end
+    return file
+end
+
+local function send(editor)
+    local file = read_file_of(editor)
+    if file == nil then
+        return
+    end
+    local request, aerr = httpfile.at(file, (editor:cursor()))
+    if request == nil then
+        mc.ui.status(TITLE .. ": " .. aerr)
         return
     end
     local path = editor:path()
-    current = {
-        id = r.id, label = request.method .. " " .. spec.url,
-        dir = path ~= nil and path:match("^(.*)/[^/]*$") or nil,
-    }
+    local started, err = start(file, request, dir_of(path), path)
+    if started == nil then
+        if err ~= nil then
+            mc.ui.message(TITLE, err)
+        end
+        return
+    end
+    current = started
     mc.ui.status(TITLE .. ": " .. current.label .. "    F5 cancels")
 end
+
+------------------------------------------------------------------------
+-- A run of the requests of a file
+
+local function show_report()
+    local lines = {}
+    local passed, failed, errors = 0, 0, 0
+    for _, r in ipairs(run.results) do
+        local verdicts_failed = 0
+        for _, v in ipairs(r.verdicts or {}) do
+            if not v.ok then
+                verdicts_failed = verdicts_failed + 1
+            end
+        end
+        local state
+        if r.error ~= nil then
+            state = "ERROR"
+            errors = errors + 1
+        elseif verdicts_failed > 0 then
+            state = "FAIL "
+            failed = failed + 1
+        else
+            state = "ok   "
+            passed = passed + 1
+        end
+        lines[#lines + 1] = string.format("%s line %d: %s%s", state, r.line, r.label,
+            r.status ~= nil and string.format("  -> %d, %d ms", r.status, r.ms) or "")
+        if r.error ~= nil then
+            lines[#lines + 1] = "        " .. r.error
+        end
+        for _, v in ipairs(r.verdicts or {}) do
+            if not v.ok then
+                lines[#lines + 1] = string.format("        line %d: %s  (%s)", v.line, v.text,
+                    tostring(v.why))
+            end
+        end
+    end
+    table.insert(lines, 1, string.format("%s: %d requests, %d passed, %d failed, %d not sent or not answered",
+        run.path or "", #run.results, passed, failed, errors))
+    table.insert(lines, 2, "")
+    local text = table.concat(lines, "\n") .. "\n"
+    local title = string.format("Run: %d passed, %d failed", passed, failed + errors)
+    if report ~= nil and viewer:call("set_text", { id = report, text = text }) ~= nil then
+        viewer:call("set_title", { id = report, title = title })
+        viewer:call("show", { id = report, focus = false })
+    else
+        local r = viewer:call("open", { title = title, text = text, place = "bottom", size = 30,
+                                        focus = false })
+        report = r ~= nil and r.id or nil
+    end
+    mc.ui.status(TITLE .. ": " .. title)
+end
+
+-- The next request of the run, or its report when there is none
+local function run_next()
+    while #run.queue > 0 do
+        local request = table.remove(run.queue, 1)
+        local started, err = start(run.file, request, run.dir, run.path)
+        if started ~= nil then
+            current = started
+            mc.ui.status(string.format("%s: %s    %d to go, F5 stops", TITLE, started.label, #run.queue))
+            return
+        end
+        run.results[#run.results + 1] = { line = request.line,
+            label = request.method .. " " .. request.url, error = err or "not sent" }
+        if err == nil then
+            -- the user gave no value: the run stops there
+            run.queue = {}
+        end
+    end
+    show_report()
+    run = nil
+end
+
+------------------------------------------------------------------------
+
+http:on("finished", function(args)
+    if current == nil or args.id ~= current.id then
+        -- an old one of ours, replaced by a newer; or of another script
+        release(args.id)
+        return
+    end
+    local done = current
+    current = nil
+
+    local result, err = http:call("result", { session = session, id = done.id })
+    if result == nil then
+        mc.ui.status(TITLE .. ": " .. tostring(err))
+        release(done.id)
+        return
+    end
+    local body, body_err
+    if result.state ~= "cancelled" and (result.status or 0) > 0 then
+        body, body_err = read_body(done.id, result.body_size)
+    end
+    local verdicts = judge(done.request, result, body)
+    history_add({ os.date("%Y-%m-%d %H:%M:%S"),
+        result.state == "complete" and tostring(result.status) or result.state,
+        tostring(math.floor((result.total_ms or 0) + 0.5)) .. "ms",
+        done.request.method, without_query(done.display.url),
+        (done.path or "") .. ":" .. done.request.line })
+
+    -- the response before goes: one is kept, for the window and to be saved
+    if shown ~= nil then
+        release(shown.id)
+    end
+    shown = { id = done.id, label = done.label, dir = done.dir, result = result,
+              body = body, error = body_err, verdicts = verdicts,
+              masked = done.display.url:find("{{", 1, true) ~= nil }
+    render()
+
+    if run ~= nil then
+        run.results[#run.results + 1] = {
+            line = done.request.line, label = done.label, verdicts = verdicts,
+            status = result.state == "complete" and result.status or nil,
+            ms = math.floor((result.total_ms or 0) + 0.5),
+            error = result.state ~= "complete"
+                and string.format("%s: %s", result.error_kind or result.state, result.error or "")
+                or nil,
+        }
+        if result.state == "cancelled" then
+            run.queue = {}
+        end
+        run_next()
+    else
+        mc.ui.status("")
+    end
+end)
+
+viewer:on("closed", function(args)
+    if args.id == window then
+        window = nil
+    elseif args.id == report then
+        report = nil
+    end
+end)
+
+mc.on("startup", function(ev)
+    if ev.data_dir ~= nil then
+        history_file = ev.data_dir .. "/rest-history"
+    end
+end)
+
+mc.on("shutdown", function()
+    if session ~= nil then
+        http:call("close_session", { session = session })
+        session = nil
+    end
+end)
 
 -- The name of a file for the body: of Content-Disposition, else of the
 -- last part of the URL, else response.bin.
@@ -445,6 +863,70 @@ local function save_response()
 end
 
 -- The editor of a .http file, or nil; a key elsewhere is the editor's own.
+
+------------------------------------------------------------------------
+-- The commands
+
+local function show_history()
+    local text = history_file ~= nil and read_text(history_file) or nil
+    if text == nil or text == "" then
+        mc.ui.message(TITLE, "No request in the history yet")
+        return
+    end
+    local lines = {}
+    for line in text:gmatch("[^\n]+") do
+        table.insert(lines, 1, (line:gsub("\t", "  ")))
+    end
+    viewer:call("open", { title = "HTTP history", text = table.concat(lines, "\n") .. "\n",
+                          place = "bottom", size = 40, focus = true })
+end
+
+local function choose_environment(editor)
+    local dir = dir_of(editor ~= nil and editor:path() or nil)
+    local envs, err = environments_of(dir)
+    if envs == nil then
+        mc.ui.message(TITLE, err)
+        return
+    end
+    -- the ids of the options are e0 for none, e1... for the names
+    local options = { { id = "e0", label = "None: the variables of the file only" } }
+    local names = {}
+    for name in pairs(envs) do
+        names[#names + 1] = name
+    end
+    table.sort(names)
+    local chosen = "e0"
+    for i, name in ipairs(names) do
+        options[#options + 1] = { id = "e" .. i, label = name }
+        if name == environment then
+            chosen = "e" .. i
+        end
+    end
+    if #names == 0 then
+        mc.ui.message(TITLE, "No http-client.env.json beside the file")
+        return
+    end
+    local r = mc.ui.dialog {
+        title = "HTTP environment",
+        width = 50,
+        controls = {
+            { id = "env", type = "select", label = "Environment:", value = chosen,
+              options = options },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "ok", type = "button", label = "&OK", default = true },
+                { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+            } },
+        },
+    }
+    if r == nil or r.button ~= "ok" then
+        return
+    end
+    environment = names[tonumber(r.values.env:sub(2)) or 0]
+    mc.ui.status(TITLE .. ": environment " .. (environment or "none"))
+end
+
+-- The editor of a .http file, or nil; a key elsewhere is the editor's own.
 local function http_editor(ev)
     local editor = ev.editor or mc.editor.current()
     local path = editor ~= nil and editor:path() or nil
@@ -454,30 +936,63 @@ local function http_editor(ev)
     return editor
 end
 
+local function cancel_current()
+    if run ~= nil then
+        run.queue = {}
+    end
+    local r = http:call("cancel", { session = session, id = current.id })
+    if r ~= nil and r.accepted then
+        mc.ui.status(TITLE .. ": cancelling")
+    end
+end
+
 mc.macro {
     id = "send-request",
     area = "editor",
     key = "F5",
     priority = 60,
     description = "Send the HTTP request under the cursor; F5 again cancels it",
-    menu = {
-        path = "Command",
-        label = "Send HTTP request",
-        position = 900,
-    },
+    menu = { path = "Command", label = "Send HTTP request", position = 900 },
     action = function(ev)
         local editor = http_editor(ev)
         if editor == nil then
             return mc.PASS
         end
         if current ~= nil then
-            local r = http:call("cancel", { session = session, id = current.id })
-            if r ~= nil and r.accepted then
-                mc.ui.status(TITLE .. ": cancelling")
-            end
+            cancel_current()
             return mc.CONSUME
         end
         send(editor)
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "run-requests",
+    area = "editor",
+    description = "Send the HTTP requests of the file one after the other, and check them",
+    menu = { path = "Command", label = "Run HTTP requests", position = 901 },
+    action = function(ev)
+        local editor = http_editor(ev)
+        if editor == nil then
+            mc.ui.message(TITLE, "Not a .http file")
+            return mc.CONSUME
+        end
+        if current ~= nil then
+            cancel_current()
+            return mc.CONSUME
+        end
+        local file = read_file_of(editor)
+        if file == nil then
+            return mc.CONSUME
+        end
+        local queue = {}
+        for _, request in ipairs(file.requests) do
+            queue[#queue + 1] = request
+        end
+        local path = editor:path()
+        run = { queue = queue, file = file, dir = dir_of(path), path = path, results = {} }
+        run_next()
         return mc.CONSUME
     end,
 }
@@ -488,11 +1003,7 @@ mc.macro {
     key = "F15",  -- Shift-F5, as the editor names it
     priority = 60,
     description = "Show the HTTP response formatted, raw or its head only",
-    menu = {
-        path = "Command",
-        label = "HTTP response view",
-        position = 901,
-    },
+    menu = { path = "Command", label = "HTTP response view", position = 902 },
     action = function(ev)
         if http_editor(ev) == nil and ev.key ~= nil then
             return mc.PASS
@@ -512,11 +1023,7 @@ mc.macro {
     id = "save-response",
     area = "editor",
     description = "Save the body of the HTTP response into a file",
-    menu = {
-        path = "Command",
-        label = "Save HTTP response...",
-        position = 902,
-    },
+    menu = { path = "Command", label = "Save HTTP response...", position = 903 },
     action = function()
         save_response()
         return mc.CONSUME
@@ -524,17 +1031,57 @@ mc.macro {
 }
 
 mc.macro {
+    id = "choose-environment",
+    area = "editor",
+    description = "Choose the environment of the HTTP requests, of http-client.env.json",
+    menu = { path = "Command", label = "HTTP environment...", position = 904 },
+    action = function(ev)
+        choose_environment(ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "show-history",
+    area = "editor",
+    description = "Show the HTTP requests sent: no bodies, no queries, no secrets",
+    menu = { path = "Command", label = "HTTP history", position = 905 },
+    action = function()
+        show_history()
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "clear-history",
+    area = "editor",
+    description = "Clear the history of the HTTP requests",
+    menu = { path = "Command", label = "Clear HTTP history", position = 906 },
+    action = function()
+        if history_file ~= nil then
+            local f = io.open(history_file, "w")
+            if f ~= nil then
+                f:close()
+            end
+        end
+        mc.ui.status(TITLE .. ": the history is cleared")
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
     id = "forget-values",
     area = "editor",
-    description = "Forget the values typed for the {{variables}} of HTTP requests",
-    menu = {
-        path = "Command",
-        label = "Forget HTTP values",
-        position = 903,
-    },
+    description = "Forget the values typed and given on, and the cookies, of HTTP requests",
+    menu = { path = "Command", label = "Forget HTTP values and cookies", position = 907 },
     action = function()
         values = {}
-        mc.ui.status(TITLE .. ": the values typed are forgotten")
+        given = {}
+        allowed = {}
+        if session ~= nil then
+            http:call("clear_cookies", { session = session })
+        end
+        mc.ui.status(TITLE .. ": the values typed and the cookies are forgotten")
         return mc.CONSUME
     end,
 }
