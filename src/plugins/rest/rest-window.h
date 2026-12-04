@@ -44,6 +44,8 @@ struct rest_window_t
     WButton *send;
     WTabset *tabs;
     WGroup *pages[REST_PAGE_COUNT];
+    struct rest_pairs_t *params;  // the pages of pairs among them
+    struct rest_pairs_t *headers;
 
     dlg_colors_t colors;  // of its widgets: the dialog of the editor has none
     int hot_color;        // of a hotkey: yellow on the background of the editor
@@ -56,6 +58,9 @@ struct rest_window_t
 /*** global variables defined in .c file *********************************************************/
 
 /*** declarations of public functions ************************************************************/
+
+/* The callback of a page: its background, then what a group does */
+cb_ret_t rest_page_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data);
 
 rest_window_t *rest_window_new (const WRect *r);
 void rest_window_show_page (rest_window_t *rw, rest_page_id_t page);

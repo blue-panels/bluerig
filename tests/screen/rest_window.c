@@ -27,6 +27,7 @@
 #include "tests/screen/editor.h"
 
 #include "src/plugins/rest/rest-window.h"
+#include "src/plugins/rest/rest-pairs.h"
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -90,7 +91,8 @@ START_TEST (test_open)
     ck_at ("[ GET ]", 2, 2);
     ck_at ("[ Send ]", 2, SCREEN_COLS - 10);
     ck_at ("[ Params ] [ Authorization ] [ Headers ] [ Body ] [ Scripts ] [ Settings ]", 4, 2);
-    ck_shown ("The parameters of the query");
+    ck_shown ("Key");
+    ck_shown ("Ins add");
 }
 END_TEST
 
@@ -103,11 +105,13 @@ START_TEST (test_tabs)
     ck_at ("https://example.org/", 2, 14);
     key (ALT ('b'));
     ck_shown ("The body: its mode");
-    ck_assert (!shown ("The parameters of the query"));
+    ck_assert (!shown ("Ins add"));
     ck_assert_int_eq (tabset_get_current (request ()->tabs), REST_PAGE_BODY);
-    key (ALT ('p'));
-    ck_shown ("The parameters of the query");
+    key (ALT ('h'));
+    ck_shown ("Name");
     ck_assert (!shown ("The body: its mode"));
+    key (ALT ('p'));
+    ck_shown ("Key");
 }
 END_TEST
 
@@ -126,14 +130,12 @@ START_TEST (test_focus)
     // the input takes no Up: the window does, not the editor, which would go to the file
     key (KEY_UP);
     ck_assert (widget_get_state (WIDGET (rw->method), WST_FOCUSED));
-    // round: from the first widget to the last ones, the tabs, Send
+    // round: from the first widget to the last ones, the table of the page, the tabs
     key (KEY_UP);
-    ck_assert (widget_get_state (WIDGET (rw->tabs), WST_FOCUSED));
-    key (KEY_UP);
-    ck_assert (widget_get_state (WIDGET (rw->send), WST_FOCUSED));
+    ck_assert (widget_get_state (WIDGET (rw->params->table), WST_FOCUSED));
     ck_assert ((rest_window_t *) GROUP (dlg)->current->data == rw);
-    key (KEY_DOWN);
-    ck_assert (widget_get_state (WIDGET (rw->tabs), WST_FOCUSED));
+    key ('\t');
+    ck_assert (widget_get_state (WIDGET (rw->method), WST_FOCUSED));
 }
 END_TEST
 
@@ -148,6 +150,53 @@ START_TEST (test_method)
     key ('\n');
     ck_assert (answered ());
     ck_at ("[ PUT ]", 2, 2);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The table of the parameters: Ins adds, Enter changes, Space switches, F8 deletes */
+START_TEST (test_params)
+{
+    rest_window_t *rw = request ();
+    const rest_pair_t *p;
+
+    key ('\t');
+    key ('\t');
+    key ('\t');
+    ck_assert (widget_get_state (WIDGET (rw->params->table), WST_FOCUSED));
+    answer ("Value:", "page\t2" T_ENTER);
+    key (KEY_IC);
+    ck_assert (answered ());
+    answer ("Value:", "per_page\t50" T_ENTER);
+    key (KEY_IC);
+    ck_assert (answered ());
+    ck_assert_int_eq (rw->params->pairs->len, 2);
+    ck_shown ("[x]|page");
+    ck_shown ("[x]|per_page");
+
+    // Space on the second: off
+    key (' ');
+    p = (const rest_pair_t *) g_ptr_array_index (rw->params->pairs, 1);
+    ck_assert (!p->on);
+    ck_shown ("[ ]|per_page");
+
+    // Enter on the first: its value changed
+    key (KEY_UP);
+    answer ("Value:",
+            "\t\025"
+            "3" T_ENTER);
+    key ('\n');
+    ck_assert (answered ());
+    p = (const rest_pair_t *) g_ptr_array_index (rw->params->pairs, 0);
+    ck_assert_str_eq (p->value, "3");
+
+    // F8 from the button bar deletes it, Del the other
+    key (KEY_F (8));
+    ck_assert_int_eq (rw->params->pairs->len, 1);
+    key (KEY_DC);
+    ck_assert_int_eq (rw->params->pairs->len, 0);
+    ck_assert (!shown ("per_page"));
 }
 END_TEST
 
@@ -200,6 +249,7 @@ main (void)
     tcase_add_test (tc_core, test_tabs);
     tcase_add_test (tc_core, test_focus);
     tcase_add_test (tc_core, test_method);
+    tcase_add_test (tc_core, test_params);
     tcase_add_test (tc_core, test_resize);
     tcase_add_test (tc_core, test_close);
 

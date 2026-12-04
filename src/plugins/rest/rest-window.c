@@ -52,6 +52,7 @@
 #include "src/editor/edittree.h"
 
 #include "rest-window.h"
+#include "rest-pairs.h"
 
 /*** global variables ****************************************************************************/
 
@@ -65,6 +66,14 @@
 #define REST_METHOD_COLS 11
 
 /*** file scope type declarations ****************************************************************/
+
+/* The commands of the button bar of the window, its own: the bar gives them to it */
+enum
+{
+    REST_CMD_NEW = 20001,
+    REST_CMD_EDIT,
+    REST_CMD_DELETE
+};
 
 /* The actions of the buttons, told apart in their callback */
 enum
@@ -101,32 +110,48 @@ static const char *const rest_methods[] = {
 /*** file scope functions ************************************************************************/
 /* --------------------------------------------------------------------------------------------- */
 
-/* A page: a group of the widgets of a tab, on the background of the window */
-static cb_ret_t
-rest_page_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
-{
-    if (msg == MSG_DRAW && widget_get_state (w, WST_VISIBLE))
-    {
-        int row;
-
-        tty_setcolor (EDITOR_NORMAL_COLOR);
-        for (row = 0; row < w->rect.lines; row++)
-            tty_draw_hline (w->rect.y + row, w->rect.x, ' ', w->rect.cols);
-    }
-    return group_default_callback (w, sender, msg, parm, data);
-}
-
-/* --------------------------------------------------------------------------------------------- */
-
+/* A page of a tab not made yet: a line of what it will hold */
 static WGroup *
-rest_page_new (int y, int x, int lines, int cols)
+rest_stub_new (int y, int x, int lines, int cols)
 {
     WGroup *g = g_new0 (WGroup, 1);
     const WRect r = { y, x, lines, cols };
 
-    // not selectable while it holds no widget that takes the focus
+    // not selectable: it holds no widget that takes the focus
     group_init (g, &r, rest_page_callback, NULL);
     return g;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The commands of the button bar on a page of pairs */
+static gboolean
+rest_window_pairs_command (rest_window_t *rw, long command)
+{
+    const int page = tabset_get_current (rw->tabs);
+    rest_pairs_t *pairs;
+
+    if (page == REST_PAGE_PARAMS)
+        pairs = rw->params;
+    else if (page == REST_PAGE_HEADERS)
+        pairs = rw->headers;
+    else
+        return FALSE;
+
+    switch (command)
+    {
+    case REST_CMD_NEW:
+        rest_pairs_add (pairs);
+        return TRUE;
+    case REST_CMD_EDIT:
+        rest_pairs_edit (pairs);
+        return TRUE;
+    case REST_CMD_DELETE:
+        rest_pairs_delete (pairs);
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -186,6 +211,9 @@ rest_window_buttonbar (rest_window_t *rw)
     for (i = 2; i <= 9; i++)
         buttonbar_clear_label (bb, i, NULL);
     buttonbar_set_label_command (bb, 1, _ ("Help"), CK_Help, NULL);
+    buttonbar_set_label_command (bb, 3, _ ("New"), REST_CMD_NEW, WIDGET (rw));
+    buttonbar_set_label_command (bb, 4, _ ("Edit"), REST_CMD_EDIT, WIDGET (rw));
+    buttonbar_set_label_command (bb, 8, _ ("Delete"), REST_CMD_DELETE, WIDGET (rw));
     buttonbar_set_label_command (bb, 9, _ ("PullDn"), CK_Menu, NULL);
     buttonbar_set_label_command (bb, 10, _ ("Quit"), CK_Quit, NULL);
     widget_draw (WIDGET (bb));
@@ -302,6 +330,11 @@ rest_window_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, voi
         }
     }
 
+    case MSG_ACTION:
+        if (rest_window_pairs_command (rw, parm))
+            return MSG_HANDLED;
+        return group_default_callback (w, sender, msg, parm, data);
+
     case MSG_DESTROY:
         if (rw->destroyed != NULL)
             rw->destroyed (rw, rw->data);
@@ -368,6 +401,23 @@ static const edit_window_class_t rest_window_class = {
 /*** public functions ****************************************************************************/
 /* --------------------------------------------------------------------------------------------- */
 
+/* A page: a group of the widgets of a tab, on the background of the window */
+cb_ret_t
+rest_page_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
+{
+    if (msg == MSG_DRAW && widget_get_state (w, WST_VISIBLE))
+    {
+        int row;
+
+        tty_setcolor (EDITOR_NORMAL_COLOR);
+        for (row = 0; row < w->rect.lines; row++)
+            tty_draw_hline (w->rect.y + row, w->rect.x, ' ', w->rect.cols);
+    }
+    return group_default_callback (w, sender, msg, parm, data);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /**
  * Make the window of a request, empty: the method GET, no URL, the first tab.
  *
@@ -409,14 +459,35 @@ rest_window_new (const WRect *r)
     // a page for each tab under the tabs, the widgets of a page placed in it once it is placed
     for (i = 0; i < REST_PAGE_COUNT; i++)
     {
-        rw->pages[i] =
-            rest_page_new (REST_TOP_ROWS, 1, MAX (lines - REST_TOP_ROWS - 1, 1), MAX (cols - 2, 1));
+        const int py = REST_TOP_ROWS, px = 1;
+        const int plines = MAX (lines - REST_TOP_ROWS - 1, 3), pcols = MAX (cols - 2, 1);
+
+        if (i == REST_PAGE_PARAMS)
+        {
+            rw->params = rest_pairs_new (py, px, plines, pcols, _ ("Parameter"), _ ("Key"));
+            rw->pages[i] = GROUP (rw->params);
+        }
+        else if (i == REST_PAGE_HEADERS)
+        {
+            rw->headers = rest_pairs_new (py, px, plines, pcols, _ ("Header"), _ ("Name"));
+            rw->pages[i] = GROUP (rw->headers);
+        }
+        else
+            rw->pages[i] = rest_stub_new (py, px, plines, pcols);
         group_add_widget_autopos (g, rw->pages[i], WPOS_KEEP_ALL, NULL);
-        group_add_widget_autopos (rw->pages[i], label_new (0, 1, _ (rest_page_stubs[i])),
-                                  WPOS_KEEP_LEFT | WPOS_KEEP_TOP, NULL);
+
+        if (i == REST_PAGE_PARAMS)
+            rest_pairs_place (rw->params);
+        else if (i == REST_PAGE_HEADERS)
+            rest_pairs_place (rw->headers);
+        else
+            group_add_widget_autopos (rw->pages[i], label_new (0, 1, _ (rest_page_stubs[i])),
+                                      WPOS_KEEP_LEFT | WPOS_KEEP_TOP, NULL);
         if (i != REST_PAGE_PARAMS)
             widget_hide (WIDGET (rw->pages[i]));
     }
+    // the URL first
+    widget_select (WIDGET (rw->url));
 
     return rw;
 }
