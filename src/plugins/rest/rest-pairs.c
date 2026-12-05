@@ -351,3 +351,54 @@ rest_pairs_delete (rest_pairs_t *page)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+
+/**
+ * The pairs of a page.
+ *
+ * @param page the page
+ *
+ * @return a floating a(bss): on, key, value of each pair, in their order
+ */
+GVariant *
+rest_pairs_get (const rest_pairs_t *page)
+{
+    GVariantBuilder b;
+    guint i;
+
+    g_variant_builder_init (&b, G_VARIANT_TYPE ("a(bss)"));
+    for (i = 0; i < page->pairs->len; i++)
+    {
+        const rest_pair_t *p = (const rest_pair_t *) g_ptr_array_index (page->pairs, i);
+
+        g_variant_builder_add (&b, "(bss)", p->on, p->key, p->value);
+    }
+    return g_variant_builder_end (&b);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * The pairs of a page from an a(bss), those it had gone; the cursor on the first.
+ *
+ * @param page  the page
+ * @param pairs a(bss): on, key, value of each pair; NULL for none
+ */
+void
+rest_pairs_set (rest_pairs_t *page, GVariant *pairs)
+{
+    g_ptr_array_set_size (page->pairs, 0);
+    if (pairs != NULL)
+    {
+        GVariantIter iter;
+        gboolean on;
+        const char *key, *value;
+
+        g_variant_iter_init (&iter, pairs);
+        while (g_variant_iter_next (&iter, "(b&s&s)", &on, &key, &value))
+            g_ptr_array_add (page->pairs, rest_pair_new (on, key, value));
+    }
+    table_set_current (page->table, 0);
+    rest_pairs_redraw (page);
+}
+
+/* --------------------------------------------------------------------------------------------- */

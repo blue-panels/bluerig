@@ -49,6 +49,9 @@ void rest_pairs_place (rest_pairs_t *page);
 void rest_pairs_add (rest_pairs_t *page);
 void rest_pairs_edit (rest_pairs_t *page);
 void rest_pairs_delete (rest_pairs_t *page);
+/* The pairs as a floating a(bss): on, key, value; and the pairs of one, none for NULL */
+GVariant *rest_pairs_get (const rest_pairs_t *page);
+void rest_pairs_set (rest_pairs_t *page, GVariant *pairs);
 
 /*** inline functions ****************************************************************************/
 
