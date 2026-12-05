@@ -566,6 +566,28 @@ textarea_draw (WTextArea *area)
     focused = widget_get_state (w, WST_FOCUSED);
     tty_setcolor (focused ? CORE_INPUT_COLOR : CORE_INPUT_UNCHANGED_COLOR);
 
+    // an empty field: what it is for, dim, a line of the placeholder a row
+    if (area->placeholder != NULL && area->lines->len == 1
+        && *(const char *) g_ptr_array_index (area->lines, 0) == '\0')
+    {
+        const char *p = area->placeholder;
+
+        for (i = 0; i < w->rect.lines; i++)
+            tty_draw_hline (w->rect.y + i, w->rect.x, ' ', w->rect.cols);
+        tty_setcolor (CORE_INPUT_UNCHANGED_COLOR);
+        for (i = 0; i < w->rect.lines && p != NULL; i++)
+        {
+            const char *end = strchr (p, '\n');
+            char *row = g_strndup (p, end != NULL ? (gsize) (end - p) : strlen (p));
+
+            widget_gotoyx (w, i, 0);
+            tty_print_string (str_fit_to_term (row, w->rect.cols, J_LEFT));
+            g_free (row);
+            p = end != NULL ? end + 1 : NULL;
+        }
+        return;
+    }
+
     for (i = 0; i < w->rect.lines; i++)
     {
         const char *line;
@@ -653,6 +675,7 @@ textarea_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *
 
     case MSG_DESTROY:
         g_ptr_array_free (area->lines, TRUE);
+        g_free (area->placeholder);
         return MSG_HANDLED;
 
     default:
@@ -725,6 +748,22 @@ textarea_new (int y, int x, int lines, int cols, const char *text)
     textarea_set_text (area, text);
 
     return area;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Give a field a placeholder: what it is for, an example of what goes in it, drawn dim while the
+ * field is empty.  It is never the text of the field, and goes away at the first character typed.
+ *
+ * @param area the field
+ * @param text the placeholder, lines parted by "\n"; NULL for none
+ */
+void
+textarea_set_placeholder (WTextArea *area, const char *text)
+{
+    g_free (area->placeholder);
+    area->placeholder = g_strdup (text);
 }
 
 /* --------------------------------------------------------------------------------------------- */
