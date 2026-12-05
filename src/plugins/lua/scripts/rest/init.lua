@@ -626,7 +626,7 @@ local function hooks_of(dir)
     end
     if trusted()[f.real_dir] ~= f.hash then
         return nil, f.path .. " is not trusted, or has changed since:\n"
-            .. "read it, then Command > Trust HTTP hooks...; nothing of it runs before"
+            .. "read it, then HTTP > Trust hooks...; nothing of it runs before"
     end
     if loaded_hooks[f.hash] == nil then
         local h, lerr = hooks.load(f.text, f.path)
@@ -1128,7 +1128,7 @@ end
 
 local function save_junit(editor)
     if last_run == nil then
-        mc.ui.message(TITLE, "No run of HTTP requests yet: Command > Run HTTP requests")
+        mc.ui.message(TITLE, "No run of HTTP requests yet: HTTP > Run requests")
         return
     end
     local base = (last_run.path or (dir_of(editor ~= nil and editor:path() or nil) .. "/requests.http"))
@@ -1281,7 +1281,7 @@ mc.macro {
     key = "F5",
     priority = 60,
     description = "Send the HTTP request under the cursor; F5 again cancels it",
-    menu = { path = "Command", label = "Send HTTP request", position = 900 },
+    menu = { path = "HTTP", label = "Send request", position = 900 },
     action = function(ev)
         local editor = http_editor(ev)
         -- in the windows of the REST client F5 is theirs
@@ -1301,7 +1301,7 @@ mc.macro {
     id = "run-requests",
     area = "editor",
     description = "Send the HTTP requests of the file one after the other, and check them",
-    menu = { path = "Command", label = "Run HTTP requests", position = 901 },
+    menu = { path = "HTTP", label = "Run requests", position = 901 },
     action = function(ev)
         local editor = http_editor(ev)
         if editor == nil then
@@ -1333,7 +1333,7 @@ mc.macro {
     key = "F15",  -- Shift-F5, as the editor names it
     priority = 60,
     description = "Show the HTTP response formatted, raw or its head only",
-    menu = { path = "Command", label = "HTTP response view", position = 902 },
+    menu = { path = "HTTP", label = "Response view", position = 902 },
     action = function(ev)
         if http_editor(ev) == nil and ev.key ~= nil then
             return mc.PASS
@@ -1353,7 +1353,7 @@ mc.macro {
     id = "save-response",
     area = "editor",
     description = "Save the body of the HTTP response into a file",
-    menu = { path = "Command", label = "Save HTTP response...", position = 903 },
+    menu = { path = "HTTP", label = "Save response...", position = 903 },
     action = function()
         save_response()
         return mc.CONSUME
@@ -1364,7 +1364,7 @@ mc.macro {
     id = "choose-environment",
     area = "editor",
     description = "Choose the environment of the HTTP requests, of http-client.env.json",
-    menu = { path = "Command", label = "HTTP environment...", position = 904 },
+    menu = { path = "HTTP", label = "Environment...", position = 904 },
     action = function(ev)
         choose_environment(ev.editor or mc.editor.current())
         return mc.CONSUME
@@ -1375,7 +1375,7 @@ mc.macro {
     id = "show-history",
     area = "editor",
     description = "Show the HTTP requests sent: no bodies, no queries, no secrets",
-    menu = { path = "Command", label = "HTTP history", position = 905 },
+    menu = { path = "HTTP", label = "History", position = 905 },
     action = function()
         show_history()
         return mc.CONSUME
@@ -1386,7 +1386,7 @@ mc.macro {
     id = "clear-history",
     area = "editor",
     description = "Clear the history of the HTTP requests",
-    menu = { path = "Command", label = "Clear HTTP history", position = 906 },
+    menu = { path = "HTTP", label = "Clear history", position = 906 },
     action = function()
         if history_file ~= nil then
             local f = io.open(history_file, "w")
@@ -1403,7 +1403,7 @@ mc.macro {
     id = "save-junit",
     area = "editor",
     description = "Save the report of the last run of HTTP requests as JUnit",
-    menu = { path = "Command", label = "Save HTTP run as JUnit...", position = 908 },
+    menu = { path = "HTTP", label = "Save run as JUnit...", position = 908 },
     action = function(ev)
         save_junit(ev.editor or mc.editor.current())
         return mc.CONSUME
@@ -1414,7 +1414,7 @@ mc.macro {
     id = "import-postman",
     area = "editor",
     description = "Make a .http file of a collection of Postman",
-    menu = { path = "Command", label = "Import Postman collection...", position = 909 },
+    menu = { path = "HTTP", label = "Import Postman collection...", position = 909 },
     action = function(ev)
         import("Postman collection", ev.editor or mc.editor.current())
         return mc.CONSUME
@@ -1425,7 +1425,7 @@ mc.macro {
     id = "import-openapi",
     area = "editor",
     description = "Make a .http file of a description of OpenAPI 3, in JSON",
-    menu = { path = "Command", label = "Import OpenAPI description...", position = 910 },
+    menu = { path = "HTTP", label = "Import OpenAPI description...", position = 910 },
     action = function(ev)
         import("OpenAPI description", ev.editor or mc.editor.current())
         return mc.CONSUME
@@ -1436,7 +1436,7 @@ mc.macro {
     id = "trust-hooks",
     area = "editor",
     description = "Read the hooks of Lua beside the .http file, and trust them or not",
-    menu = { path = "Command", label = "Trust HTTP hooks...", position = 911 },
+    menu = { path = "HTTP", label = "Trust hooks...", position = 911 },
     action = function(ev)
         trust_hooks(ev.editor or mc.editor.current())
         return mc.CONSUME
@@ -1447,7 +1447,7 @@ mc.macro {
     id = "forget-values",
     area = "editor",
     description = "Forget the values typed and given on, and the cookies, of HTTP requests",
-    menu = { path = "Command", label = "Forget HTTP values and cookies", position = 907 },
+    menu = { path = "HTTP", label = "Forget values and cookies", position = 907 },
     action = function()
         values = {}
         given = {}
