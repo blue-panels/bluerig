@@ -417,6 +417,24 @@ textarea_key (WTextArea *area, int key)
              || key == XCTRL ('a') || key == XCTRL ('e'))
         area->mark_line = -1;
 
+    // a text to be read: what would change it is not its key, a letter may be a hotkey
+    if (area->read_only)
+        switch (key)
+        {
+        case KEY_M_SHIFT | KEY_IC:
+        case KEY_M_SHIFT | KEY_DC:
+        case KEY_BACKSPACE:
+        case KEY_DC:
+        case '\n':
+        case '\r':
+        case KEY_ENTER:
+            return MSG_NOT_HANDLED;
+        default:
+            if (key >= 32 && key <= 255)
+                return MSG_NOT_HANDLED;
+            break;
+        }
+
     switch (key)
     {
     case KEY_M_CTRL | KEY_IC:  // Ctrl-Insert: copy
@@ -707,6 +725,22 @@ textarea_new (int y, int x, int lines, int cols, const char *text)
     textarea_set_text (area, text);
 
     return area;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Make a field a text to be read: the cursor moves in it and what is marked is copied, but no key
+ * changes it.  It is no input then: a letter typed there may be the hotkey of a widget.
+ *
+ * @param area      the field
+ * @param read_only TRUE: no key changes the text
+ */
+void
+textarea_set_read_only (WTextArea *area, gboolean read_only)
+{
+    area->read_only = read_only;
+    widget_set_options (WIDGET (area), WOP_IS_INPUT, !read_only);
 }
 
 /* --------------------------------------------------------------------------------------------- */

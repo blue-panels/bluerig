@@ -23,6 +23,7 @@ typedef struct WTextArea
     int mark_point;
     char charbuf[MB_LEN_MAX];  // the bytes of a character still coming in
     size_t charpoint;          // how many of them there are
+    gboolean read_only;        // the cursor moves and the text is copied, never changed
 } WTextArea;
 
 /*** declarations of public functions ************************************************************/
@@ -30,6 +31,7 @@ typedef struct WTextArea
 WTextArea *textarea_new (int y, int x, int lines, int cols, const char *text);
 void textarea_set_text (WTextArea *area, const char *text);
 char *textarea_get_text (const WTextArea *area);
+void textarea_set_read_only (WTextArea *area, gboolean read_only);
 
 /* The marked text, and what is done to it. */
 void textarea_mark (WTextArea *area, gboolean on);
