@@ -527,6 +527,27 @@ rest_window_side_x (const rest_window_t *rw)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* While a request goes: a wheel and the time since it was sent after the title, "[/ 1.2 s]", in
+   @room columns at most; the cursor after the title */
+static void
+rest_window_draw_busy (const rest_window_t *rw, int room)
+{
+    static const char wheel[] = "|/-\\";
+    const gint64 ms = (g_get_monotonic_time () - rw->busy_since) / 1000;
+    char text[32];
+
+    if (!rw->busy)
+        return;
+    g_snprintf (text, sizeof (text), "[%c %d.%d s]", wheel[rw->spin % 4], (int) (ms / 1000),
+                (int) (ms % 1000 / 100));
+    if ((int) strlen (text) + 1 > room)
+        return;
+    tty_print_char (mc_tty_frm[MC_TTY_FRM_HORIZ]);
+    tty_print_string (text);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The lines inside the window: under the request line, across; between the tabs and the page,
    down to the bottom.  Their ends on the frame are the frame's */
 static void
@@ -601,6 +622,7 @@ rest_window_draw_frame (rest_window_t *rw)
             tty_print_char ('[');
             tty_print_string (str_term_trim (title, cols));
             tty_print_char (']');
+            rest_window_draw_busy (rw, cols - str_term_width1 (title));
         }
     }
     rest_window_draw_lines (rw, color);
@@ -1196,6 +1218,58 @@ rest_window_new (const WRect *r)
     // the URL first
     widget_select (WIDGET (rw->url));
     return rw;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * A request sent and its response not come yet, or come: Send is blocked meanwhile, a wheel turns
+ * on the frame.
+ *
+ * @param rw   the window
+ * @param busy TRUE when a request goes
+ */
+void
+rest_window_set_busy (rest_window_t *rw, gboolean busy)
+{
+    if (busy && !rw->busy)
+    {
+        rw->busy_since = g_get_monotonic_time ();
+        rw->spin = 0;
+    }
+    rw->busy = busy;
+    widget_disable (WIDGET (rw->send), busy);
+    if (widget_get_state (WIDGET (rw), WST_VISIBLE))
+        widget_draw (WIDGET (rw));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * The wheel a step on, while a request goes.
+ *
+ * @param rw the window
+ */
+void
+rest_window_tick (rest_window_t *rw)
+{
+    WDialog *h;
+    WMenuBar *menubar;
+
+    if (!rw->busy)
+        return;
+    rw->spin++;
+    if (!widget_get_state (WIDGET (rw), WST_VISIBLE))
+        return;
+    /* a dialog over the editor, a list of a button, a message, or a menu dropped: the wheel
+       waits, the window would be drawn over them */
+    h = widget_get_dialog (WIDGET (rw));
+    if (h == NULL || top_dlg == NULL || top_dlg->data != h)
+        return;
+    menubar = menubar_find (h);
+    if (menubar != NULL && menubar->is_dropped)
+        return;
+    widget_draw (WIDGET (rw));
 }
 
 /* --------------------------------------------------------------------------------------------- */

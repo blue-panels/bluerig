@@ -139,6 +139,11 @@ struct rest_window_t
     dlg_colors_t colors;  // of its widgets: the dialog of the editor has none
     int hot_color;        // of a hotkey: yellow on the background of the editor
 
+    // a request sent, its response not come yet: Send blocked, a wheel turning on the frame
+    gboolean busy;
+    gint64 busy_since;  // g_get_monotonic_time () when it was sent
+    int spin;           // the step of the wheel
+
     // what the user asks of it; @area the field of REST_EVENT_EDIT
     void (*event) (rest_window_t *rw, rest_event_t event, WTextArea *area, void *data);
     // told when the window is destroyed: its owner forgets it
@@ -171,6 +176,10 @@ int rest_window_area_index (const rest_window_t *rw, const WTextArea *area);
 const char *rest_window_area_file (const rest_window_t *rw, int index);
 /* A field edited in the editor is read only till its window is closed */
 void rest_window_lock_area (rest_window_t *rw, int index, gboolean locked);
+/* A request sent and its response not come yet, or come */
+void rest_window_set_busy (rest_window_t *rw, gboolean busy);
+/* The wheel a step on, while a request goes */
+void rest_window_tick (rest_window_t *rw);
 
 /*** inline functions ****************************************************************************/
 
