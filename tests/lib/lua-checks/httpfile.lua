@@ -404,3 +404,95 @@ local t = hk.parse_trust("ab12\t/w\nnot a line\ncd34\t/x y\n")
 assert(t["/w"] == "ab12" and t["/x y"] == "cd34")
 assert(hk.format_trust(t) == "ab12\t/w\ncd34\t/x y\n")
 assert(hk.format_trust({}) == "")
+
+-- a request written back into its block: the directives, the scripts and
+-- the headers off of the REST client, the rest of the file as it was
+do
+    local text = table.concat({
+        "### List",                       -- 1
+        "# a note",                       -- 2
+        "# @no-redirect",                 -- 3
+        "# @pre {%",                      -- 4
+        "# req.url = req.url .. '?x'",    -- 5
+        "# %}",                           -- 6
+        "GET https://h/users",            -- 7
+        "Accept: */*",                    -- 8
+        "#- X-Debug: 1",                  -- 9
+        "",                               -- 10
+        "### Next",                       -- 11
+        "GET https://h/next",             -- 12
+        "",
+    }, "\n")
+    local file = parse(text)
+    local r = file.requests[1]
+    assert(r.directives["no-redirect"] ~= nil and r.directives.pre == "{%")
+    local lines = hf.lines(text)
+    local scripts = hf.scripts(lines, r)
+    assert(scripts.pre == "req.url = req.url .. '?x'", scripts.pre)
+    local off = hf.headers_off(lines, r)
+    assert(#off == 1 and off[1].name == "X-Debug" and off[1].value == "1")
+    assert(#r.headers == 1)
+
+    r.method = "POST"
+    r.directives = { timeout = "30" }
+    r.scripts = { post = "ctx.check(res.status == 200, 'ok')" }
+    r.headers_off = {}
+    r.body = '{"a": 1}'
+    r.checks = { { kind = "check", text = "status == 201" } }
+    local new = hf.write(text, r)
+    assert(new == table.concat({
+        "### List",
+        "# a note",
+        "# @timeout 30",
+        "# @post {%",
+        "# ctx.check(res.status == 200, 'ok')",
+        "# %}",
+        "POST https://h/users",
+        "Accept: */*",
+        "",
+        '{"a": 1}',
+        "",
+        "?? status == 201",
+        "",
+        "### Next",
+        "GET https://h/next",
+        "",
+    }, "\n"), new)
+    local again = parse(new)
+    assert(#again.requests == 2 and again.requests[1].method == "POST")
+    assert(again.requests[1].directives.timeout == "30")
+    assert(hf.scripts(hf.lines(new), again.requests[1]).post == "ctx.check(res.status == 200, 'ok')")
+    local spec = hf.resolve(again, again.requests[1], { env = function() return nil end })
+    assert(spec.timeout_ms == 30000)
+
+    -- a new request at the end, then gone again
+    local added, line = hf.append(new, "Third", "GET", "https://h/3")
+    local third = parse(added)
+    assert(#third.requests == 3 and third.requests[3].line == line and third.requests[3].name == "Third")
+    assert(hf.remove(added, third.requests[3]) == new .. "\n")
+end
+
+-- the authorization in the window: Basic user:password is the user and the
+-- password; Basic of base64 already, or of a {{value}}, a header as it is
+do
+    local ui = require("ui")
+    local function auth_of(value)
+        local text = "GET http://h/\nAuthorization: " .. value .. "\n"
+        local file = parse(text)
+        file.text, file.path = text, "/w/a.http"
+        return ui.to_ui(file, file.requests[1], "1:1")
+    end
+    local u = auth_of("Basic ann:secret")
+    assert(u.auth_type == "basic" and u.auth_1 == "ann" and u.auth_2 == "secret")
+    u = auth_of("Basic ann secret")
+    assert(u.auth_type == "basic" and u.auth_1 == "ann" and u.auth_2 == "secret")
+    for _, value in ipairs({ "Basic YW5uOnNlY3JldA==", "Basic {{token}}" }) do
+        u = auth_of(value)
+        assert(u.auth_type == "none", value)
+        local kept = false
+        for _, h in ipairs(u.headers) do
+            kept = kept or (h.name == "Authorization" and h.value == value)
+        end
+        assert(kept, value)
+    end
+end

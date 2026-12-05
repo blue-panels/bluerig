@@ -30,6 +30,7 @@ local httpfile = require("httpfile")
 local checks = require("checks")
 local importers = require("importers")
 local hooks = require("hooks")
+local ui = require("ui")
 
 local http = mc.service("http")
 local viewer = mc.service("viewer")
@@ -637,8 +638,43 @@ local function hooks_of(dir)
     return loaded_hooks[f.hash]
 end
 
--- Start a request; the table that waits for its end, or nil and the message
-local function start(file, request, dir, path)
+-- The hooks of the directory and those of the request, one after the other
+local function both_hooks(a, b)
+    if a == nil or b == nil then
+        return a or b
+    end
+    return {
+        pre = function(req, ctx)
+            if a.pre ~= nil then a.pre(req, ctx) end
+            if b.pre ~= nil then b.pre(req, ctx) end
+        end,
+        post = function(res, ctx)
+            if a.post ~= nil then a.post(res, ctx) end
+            if b.post ~= nil then b.post(res, ctx) end
+        end,
+    }
+end
+
+-- Start a request; the table that waits for its end, or nil and the message.
+-- extra: the hooks of the scripts of the request, trusted already
+-- A request of GraphQL, "# @graphql": its body, the query and after an
+-- empty line the variables, goes as the JSON of GraphQL, however it is sent
+local function graphql_request(request)
+    if request.directives == nil or request.directives.graphql == nil or request.body == nil then
+        return request
+    end
+    local copy = {}
+    for k, v in pairs(request) do
+        copy[k] = v
+    end
+    local q, v = request.body:match("^(.-)\r?\n%s*\r?\n(.*)$")
+    copy.body = ui.graphql_body(q or request.body, v)
+    copy.parts = nil
+    return copy
+end
+
+local function start(file, request, dir, path, extra)
+    request = graphql_request(request)
     local spec, display = prepare(file, request, dir)
     if spec == nil then
         return nil, display
@@ -647,6 +683,7 @@ local function start(file, request, dir, path)
     if herr ~= nil then
         return nil, herr
     end
+    h = both_hooks(h, extra)
     local ctx = { name = request.name, line = request.line }
     local url = spec.url
     local ok, perr = hooks.pre(h, spec, ctx)
@@ -690,25 +727,45 @@ local function read_file_of(editor)
     return file
 end
 
+local request_hooks  -- the hooks of the scripts of a request, made below
+
 local function send(editor)
     local file = read_file_of(editor)
     if file == nil then
         return
     end
-    local request, aerr = httpfile.at(file, (editor:cursor()))
+    local line = editor:cursor()
+    local request, aerr = httpfile.at(file, line)
     if request == nil then
         mc.ui.status(TITLE .. ": " .. aerr)
         return
     end
     local path = editor:path()
-    local started, err = start(file, request, dir_of(path), path)
+    -- a file of the REST client: the request in its window, its scripts run, the response in
+    -- its windows, not in one of its own
+    local of_ui = ui.select_at(path, line)
+    local extra
+    if of_ui then
+        local herr
+        extra, herr = request_hooks(path, request,
+            httpfile.scripts(httpfile.lines(editor:text() or ""), request))
+        if herr ~= nil then
+            mc.ui.message(TITLE, herr)
+            return
+        end
+    end
+    local started, err = start(file, request, dir_of(path), path, extra)
     if started == nil then
         if err ~= nil then
             mc.ui.message(TITLE, err)
         end
         return
     end
+    started.ui = of_ui
     current = started
+    if of_ui then
+        ui.busy(true)
+    end
     mc.ui.status(TITLE .. ": " .. current.label .. "    F5 cancels")
 end
 
@@ -801,6 +858,9 @@ http:on("finished", function(args)
     if result == nil then
         mc.ui.status(TITLE .. ": " .. tostring(err))
         release(done.id)
+        if done.ui then
+            ui.busy(false)
+        end
         return
     end
     local body, body_err
@@ -830,7 +890,13 @@ http:on("finished", function(args)
     shown = { id = done.id, label = done.label, dir = done.dir, result = result,
               body = body, error = body_err, verdicts = verdicts,
               masked = done.display.url:find("{{", 1, true) ~= nil }
-    render()
+    -- the windows of the REST client show it, when the request is theirs
+    if done.ui then
+        ui.show_response(shown)
+        ui.busy(false)
+    else
+        render()
+    end
 
     if run ~= nil then
         run.results[#run.results + 1] = {
@@ -1144,8 +1210,8 @@ local function show_history()
                           place = "bottom", size = 40, focus = true })
 end
 
-local function choose_environment(editor)
-    local dir = dir_of(editor ~= nil and editor:path() or nil)
+local function choose_environment(editor, in_dir)
+    local dir = in_dir or dir_of(editor ~= nil and editor:path() or nil)
     local envs, err = environments_of(dir)
     if envs == nil then
         mc.ui.message(TITLE, err)
@@ -1218,7 +1284,8 @@ mc.macro {
     menu = { path = "Command", label = "Send HTTP request", position = 900 },
     action = function(ev)
         local editor = http_editor(ev)
-        if editor == nil then
+        -- in the windows of the REST client F5 is theirs
+        if editor == nil or ui.focused() then
             return mc.PASS
         end
         if current ~= nil then
@@ -1391,4 +1458,94 @@ mc.macro {
         mc.ui.status(TITLE .. ": the values typed and the cookies are forgotten")
         return mc.CONSUME
     end,
+}
+
+------------------------------------------------------------------------
+-- The windows of the REST client (lib/ui.lua)
+
+-- The lines of the history, the last first
+local function history_lines()
+    local text = history_file ~= nil and read_text(history_file) or ""
+    local lines = {}
+    for line in text:gmatch("[^\n]+") do
+        table.insert(lines, 1, (line:gsub("\t", "  ")))
+    end
+    return lines
+end
+
+-- The hooks of the scripts of a request, once the user trusts them as they
+-- are: nil when there are none; nil and why when they may not run
+function request_hooks(path, request, scripts)
+    local pre, post = scripts.pre or "", scripts.post or ""
+    if not pre:match("%S") and not post:match("%S") then
+        return nil
+    end
+    local text = "return {\npre = function(req, ctx)\n" .. pre .. "\nend,\n"
+        .. "post = function(res, ctx)\n" .. post .. "\nend,\n}\n"
+    local sum, err = http:call("file_hash", { data = text })
+    if sum == nil then
+        return nil, tostring(err)
+    end
+    local key = path .. "#" .. (request.name or tostring(request.line))
+    local all = trusted()
+    if all[key] ~= sum.sha256 then
+        local r = mc.ui.dialog {
+            title = "Trust the scripts",
+            width = 70,
+            controls = {
+                { type = "label", text = "The scripts of " .. (request.name or "the request") .. "," },
+                { type = "label", text = "in the tab Scripts, are code of Lua that runs with your rights." },
+                { type = "label", text = "Trust them, as they are now? A change of them asks again." },
+                { type = "hbox", expand_x = true, controls = {
+                    { type = "spacer", expand_x = true },
+                    { id = "trust", type = "button", label = "&Trust" },
+                    { id = "cancel", type = "button", label = "&Cancel", default = true, cancel = true },
+                } },
+            },
+        }
+        if r == nil or r.button ~= "trust" then
+            return nil, "The scripts of the request are not trusted: nothing was sent"
+        end
+        if trust_file == nil then
+            return nil, "No place to keep what is trusted"
+        end
+        all[key] = sum.sha256
+        local ok, werr = write_file(trust_file, hooks.format_trust(all))
+        if not ok then
+            return nil, tostring(werr)
+        end
+    end
+    if loaded_hooks[sum.sha256] == nil then
+        local h, lerr = hooks.load(text, key)
+        if h == nil then
+            return nil, lerr
+        end
+        loaded_hooks[sum.sha256] = h
+    end
+    return loaded_hooks[sum.sha256]
+end
+
+ui.attach {
+    dir_of = dir_of,
+    send = function(file, request, dir, path, scripts)
+        local extra, herr = request_hooks(path, request, scripts or {})
+        if herr ~= nil then
+            return herr
+        end
+        local started, err = start(file, request, dir, path, extra)
+        if started == nil then
+            return err
+        end
+        started.ui = true
+        current = started
+        mc.ui.status(TITLE .. ": " .. started.label .. "    F5 cancels")
+        return nil
+    end,
+    running = function() return current ~= nil end,
+    cancel = function() cancel_current() end,
+    response = function() return shown end,
+    body_lines = function(result, body) return body_lines(result, body, true) end,
+    environment = function() return environment end,
+    choose_environment = function(dir) choose_environment(nil, dir) end,
+    history = history_lines,
 }

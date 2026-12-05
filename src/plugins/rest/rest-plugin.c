@@ -67,6 +67,7 @@
 
 #include "lib/global.h"
 #include "lib/skin.h"
+#include "lib/strutil.h"
 #include "lib/tty/tty.h"
 #include "lib/tty/key.h"  // add_select_channel ()
 #include "lib/widget.h"
@@ -125,11 +126,13 @@ typedef struct
     GThread *ticker;
     gint ticker_stop;
     int tick_pipe[2];
+    char *shown_id;  // of the request in the window of the request: the cursor of the tree on it
 } rest_t;
 
 /*** forward declarations (file scope functions) *************************************************/
 
 const mc_editor_plugin_t *mc_editor_plugin_register (void);
+static void rest_tree_follow (rest_t *r);
 
 /*** file scope variables ************************************************************************/
 
@@ -664,6 +667,22 @@ rest_tree_buttonbar (edit_tree_t *tree, WButtonBar *bb)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The request in the window of the request is marked by a dot, wherever the cursor of the tree
+   is: not by ">", which is the mark of a node that opens */
+static const char *
+rest_tree_leaf_mark (edit_tree_t *tree, const mctree_node_t *node)
+{
+    const rest_t *r = (const rest_t *) tree->data;
+    const rest_node_t *n = (const rest_node_t *) node->data;
+
+    if (n == NULL || r->shown_id == NULL || strcmp (n->id, r->shown_id) != 0)
+        return NULL;
+    // the bullet, U+2022, in a terminal of UTF-8
+    return str_isutf8 (str_detect_termencoding ()) ? "\xe2\x80\xa2 " : "* ";
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 rest_tree_closed (edit_tree_t *tree)
 {
@@ -676,6 +695,7 @@ rest_tree_closed (edit_tree_t *tree)
 
 static const edit_tree_ops_t rest_tree_ops = {
     .row = rest_tree_row,
+    .leaf_mark = rest_tree_leaf_mark,
     .colors = rest_tree_colors,
     .activate = rest_tree_activate,
     .key = rest_tree_key,
@@ -726,8 +746,12 @@ rest_open (rest_t *r)
     {
         r->tree = edit_tree_new (r->tree_title != NULL ? r->tree_title : _ ("Collections"),
                                  &rest_tree_ops, r);
+        // the request in the window of the request is seen in the tree, the tree with the
+        // focus or not
+        r->tree->show_unfocused_cursor = TRUE;
         if (r->model != NULL)
             mctree_view_set_model (r->tree->view, r->model);
+        rest_tree_follow (r);
         host->window_add (host, r->tree);
         host->window_dock_right (host, r->tree,
                                  CLAMP (area.cols * REST_TREE_SIZE / 100, 24, area.cols / 2));
@@ -816,10 +840,60 @@ static const mc_ep_window_kind_t rest_request_kind = {
 /* The service */
 /* --------------------------------------------------------------------------------------------- */
 
+/* The cursor of the collections on the request shown, the tree with the focus or not, and the
+   mark of the request shown moved there; a new request has none */
+static void
+rest_tree_follow (rest_t *r)
+{
+    guint i;
+
+    if (r->tree == NULL || r->model == NULL)
+        return;
+    for (i = 0; r->shown_id != NULL && i < r->model->nodes->len; i++)
+    {
+        mctree_node_t *n = g_ptr_array_index (r->model->nodes, i);
+
+        if (n->data != NULL && strcmp (((const rest_node_t *) n->data)->id, r->shown_id) == 0)
+        {
+            mctree_view_goto_node (r->tree->view, n);
+            break;
+        }
+    }
+    if (widget_get_state (WIDGET (r->tree), WST_VISIBLE))
+        widget_draw (WIDGET (r->tree));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 rest_set_request (rest_t *r, GVariant *args)
 {
     GVariant *request = rest_request_variant (args);
+    char *id = rest_dup_string (request, "id");
+
+    /* another request: the fields of the one before open in the editor are of it, not of this
+       one; their files are left to the editor, the fields are the user's again */
+    if (g_strcmp0 (id, r->shown_id) != 0)
+    {
+        guint i = 0;
+
+        while (i < r->edits->len)
+        {
+            const rest_edit_t *e = g_ptr_array_index (r->edits, i);
+
+            if (e->area >= 0)
+            {
+                if (r->request != NULL)
+                    rest_window_lock_area (r->request, e->area, FALSE);
+                g_ptr_array_remove_index (r->edits, i);
+            }
+            else
+                i++;
+        }
+    }
+    g_free (r->shown_id);
+    r->shown_id = id;
+    rest_tree_follow (r);
 
     if (r->request != NULL)
     {
@@ -939,6 +1013,7 @@ rest_set_tree (rest_t *r, GVariant *args)
         if (r->tree_title != NULL)
             edit_tree_set_title (r->tree, r->tree_title);
         edit_tree_rebuild (r->tree);
+        rest_tree_follow (r);
     }
     return rest_answer_empty ();
 }
@@ -1104,6 +1179,7 @@ rest_plugin_close (void *plugin_data)
     g_free (r->tree_title);
     g_free (r->body_name);
     g_free (r->body_text);
+    g_free (r->shown_id);
     g_free (r);
 }
 

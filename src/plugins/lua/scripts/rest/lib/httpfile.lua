@@ -402,6 +402,11 @@ function M.resolve(file, request, opts)
     if request.directives ~= nil and request.directives["no-redirect"] ~= nil then
         out.redirect = { follow = false }
     end
+    -- "# @timeout 30": seconds for the whole of the request
+    local timeout = tonumber(request.directives ~= nil and request.directives.timeout or "")
+    if timeout ~= nil and timeout > 0 then
+        out.timeout_ms = math.floor(timeout * 1000)
+    end
     for _, h in ipairs(request.headers) do
         local value
         value, err = M.expand(h.value, lookup)
@@ -455,6 +460,198 @@ function M.resolve(file, request, opts)
         end
     end
     return out, display
+end
+
+------------------------------------------------------------------------
+-- Writing back: a request changed by the REST client goes into its block,
+-- the rest of the file as it was.
+
+-- The lines of a text, each with its end.
+M.lines = split_lines
+
+-- The lines of a request from its request line to the end of its block:
+-- the request line, the headers and those off ("#- Name: value"), the body
+-- as it is, the checks.
+function M.format(request)
+    local out = { request.method .. " " .. request.url
+        .. (request.version ~= nil and (" HTTP/" .. request.version) or "") }
+    for _, h in ipairs(request.headers) do
+        out[#out + 1] = h.name .. ": " .. h.value
+    end
+    for _, h in ipairs(request.headers_off or {}) do
+        out[#out + 1] = "#- " .. h.name .. ": " .. h.value
+    end
+    for _, p in ipairs(request.params_off or {}) do
+        out[#out + 1] = "#- ?" .. p.name .. "=" .. p.value
+    end
+    if request.body ~= nil and request.body ~= "" then
+        out[#out + 1] = ""
+        out[#out + 1] = request.body
+    end
+    if #request.checks > 0 then
+        out[#out + 1] = ""
+        for _, c in ipairs(request.checks) do
+            out[#out + 1] = c.kind == "check" and ("?? " .. c.text) or (">> " .. c.name .. " = " .. c.text)
+        end
+    end
+    return table.concat(out, "\n") .. "\n"
+end
+
+-- The directives the REST client writes before a request line, in their
+-- order; the others of the block stay as they are
+local DIRECTIVES = { "no-redirect", "no-cookie-jar", "timeout", "api-key", "graphql" }
+local WRITTEN = {}
+for _, d in ipairs(DIRECTIVES) do
+    WRITTEN[d] = true
+end
+
+-- A script before the request line: "# @pre {%", its lines after "# ",
+-- "# %}"
+local function script_lines(out, name, text)
+    if text == nil or text:match("^%s*$") then
+        return
+    end
+    out[#out + 1] = "# @" .. name .. " {%"
+    for line in (text:gsub("\n$", "") .. "\n"):gmatch("(.-)\n") do
+        out[#out + 1] = line == "" and "#" or ("# " .. line)
+    end
+    out[#out + 1] = "# %}"
+end
+
+-- The scripts of a block, { pre, post }, read from its lines before the
+-- request line
+function M.scripts(lines, request)
+    local scripts = {}
+    local name, body = nil, nil
+    for i = request.first, request.line - 1 do
+        local line = strip_end(lines[i])
+        if name == nil then
+            name = line:match("^%s*#%s*@(%a+)%s*{%%%s*$")
+            if name ~= nil then
+                body = {}
+            end
+        elseif line:match("^%s*#%s*%%}%s*$") then
+            scripts[name] = table.concat(body, "\n")
+            name = nil
+        else
+            body[#body + 1] = line:match("^%s*# ?(.*)$") or line
+        end
+    end
+    return scripts
+end
+
+-- The headers off of a block: "#- Name: value" among its headers
+function M.headers_off(lines, request)
+    local off = {}
+    for i = request.line + 1, request.last do
+        local line = strip_end(lines[i])
+        if is_blank(line) then
+            break
+        end
+        local name, value = line:match("^#%-%s*([^:%s?]+)%s*:%s*(.-)%s*$")
+        if name ~= nil then
+            off[#off + 1] = { name = name, value = value }
+        end
+    end
+    return off
+end
+
+-- The parameters off of a block: "#- ?name=value" among its headers
+function M.params_off(lines, request)
+    local off = {}
+    for i = request.line + 1, request.last do
+        local line = strip_end(lines[i])
+        if is_blank(line) then
+            break
+        end
+        local name, value = line:match("^#%-%s*%?([^=]*)=?(.-)%s*$")
+        if name ~= nil then
+            off[#off + 1] = { name = name, value = value }
+        end
+    end
+    return off
+end
+
+-- text with the block of request written again from it: the comments and
+-- the variables before the request line stay, the directives are those of
+-- request.directives, the scripts those of request.scripts, an empty line
+-- before the next block.  The new text, and the byte range of the old one
+-- that changed, from 0, half open.
+function M.write(text, request)
+    local lines = split_lines(text)
+    local first, last = request.first, math.min(request.last, #lines)
+    local out = {}
+    local in_script = false
+    for i = first, request.line - 1 do
+        local line = strip_end(lines[i])
+        local directive = line:match("^%s*[#/]+%s*@([%a][%w%-]*)")
+        if in_script then
+            in_script = not line:match("^%s*#%s*%%}%s*$")
+        elseif line:match("^%s*#%s*@%a+%s*{%%%s*$") then
+            in_script = true
+        elseif directive == nil or not WRITTEN[directive] then
+            out[#out + 1] = line
+        end
+    end
+    -- the empty lines before the request line go after the directives
+    while #out > 0 and out[#out] == "" do
+        out[#out] = nil
+    end
+    for _, d in ipairs(DIRECTIVES) do
+        local value = request.directives ~= nil and request.directives[d] or nil
+        if value ~= nil then
+            out[#out + 1] = "# @" .. d .. (value ~= "" and (" " .. value) or "")
+        end
+    end
+    local scripts = request.scripts or {}
+    script_lines(out, "pre", scripts.pre)
+    script_lines(out, "post", scripts.post)
+    local block = (#out > 0 and (table.concat(out, "\n") .. "\n") or "") .. M.format(request)
+    if last < #lines then
+        block = block .. "\n"
+    end
+    local from = 0
+    for i = 1, first - 1 do
+        from = from + #lines[i]
+    end
+    local to = from
+    for i = first, last do
+        to = to + #lines[i]
+    end
+    -- a file without an end of line after its last block keeps it so; one of CR LF keeps them
+    if last == #lines and not text:match("\n$") then
+        block = block:gsub("\n$", "")
+    end
+    if text:find("\r\n", 1, true) ~= nil then
+        block = block:gsub("\r?\n", "\r\n")
+    end
+    return text:sub(1, from) .. block .. text:sub(to + 1), from, to, block
+end
+
+-- A new request at the end of text: its text, and the line of its request line
+function M.append(text, name, method, url)
+    local sep = (text == "" or text:match("\n\n$")) and "" or (text:match("\n$") and "\n" or "\n\n")
+    local added = sep .. "### " .. name .. "\n" .. method .. " " .. url .. "\n"
+    local before = #split_lines(text .. sep)
+    return text .. added, before + 2
+end
+
+-- text without the block of request, and the "###" line before it
+function M.remove(text, request)
+    local lines = split_lines(text)
+    local from_line = request.first - 1
+    if from_line < 1 or not strip_end(lines[from_line] or ""):match("^###") then
+        from_line = request.first
+    end
+    local from = 0
+    for i = 1, from_line - 1 do
+        from = from + #lines[i]
+    end
+    local to = from
+    for i = from_line, math.min(request.last, #lines) do
+        to = to + #lines[i]
+    end
+    return text:sub(1, from) .. text:sub(to + 1)
 end
 
 return M

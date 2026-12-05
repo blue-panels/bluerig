@@ -26,6 +26,8 @@
 
 #include "tests/screen/editor.h"
 
+#include "src/editor/edittree.h"
+
 #include "src/plugins/rest/rest-window.h"
 #include "src/plugins/rest/rest-pairs.h"
 
@@ -81,6 +83,33 @@ ck_at (const char *a, int row, int col)
 
     ck_assert_msg (screen_find (a, &r, &c), "not shown: %s", a);
     ck_assert_msg (r == row && c == col, "%s at %d,%d, not %d,%d", a, r, c, row, col);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The row of @label in the collections has the mark of the request of the window, as the
+   terminal of the test has it */
+static gboolean
+tree_marked (const char *label)
+{
+    char *row = g_strconcat (str_isutf8 (str_detect_termencoding ()) ? "\xe2\x80\xa2 " : "* ",
+                             label, (char *) NULL);
+    const gboolean found = shown (row);
+
+    g_free (row);
+    return found;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The row of @label in the collections has the cursor of the tree */
+static gboolean
+tree_cursor_on (const char *label)
+{
+    int row, col;
+
+    ck_assert_msg (screen_find (label, &row, &col), "not shown: %s", label);
+    return screen_color (row, col - 1) == edit_tree_cursor_color ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -596,6 +625,23 @@ START_TEST (test_service)
     ck_shown ("ctions (dev");
     ck_shown ("users.http");
     ck_shown ("POST   add");
+    // the request of the window is seen in the tree, which has not the focus
+    ck_assert (tree_cursor_on ("POST   add"));
+    ck_assert (!tree_cursor_on ("GET    list"));
+    // and marked, wherever the cursor goes
+    ck_assert (tree_marked ("POST   add"));
+    got = mc_service_call ("rest-ui", "get_request", NULL, NULL);
+    answer =
+        mc_service_call ("rest-ui", "set_request", g_variant_new_parsed ("{'id': <'1:1'>}"), NULL);
+    g_variant_unref (answer);
+    widget_draw (WIDGET (dlg));
+    ck_assert (tree_cursor_on ("GET    list"));
+    ck_assert (!tree_cursor_on ("POST   add"));
+    ck_assert (tree_marked ("GET    list"));
+    ck_assert (!tree_marked ("POST   add"));
+    answer = mc_service_call ("rest-ui", "set_request", got, NULL);
+    g_variant_unref (answer);
+    g_variant_unref (got);
 
     // a request sent: Send blocked and a wheel on the frame until its response comes
     answer = mc_service_call ("rest-ui", "busy", g_variant_new_parsed ("{'busy': <true>}"), NULL);
