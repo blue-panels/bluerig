@@ -187,7 +187,12 @@ local function read_text(path)
     return text
 end
 
--- The secrets of secrets.env, or .env: { KEY = value }, or nil and why
+-- The salt of the values masked in secrets.env, "enc:...": the same as
+-- the plugins of mcommander mask the passwords they keep
+local SECRET_SALT = "rest"
+
+-- The secrets of secrets.env, or .env: { KEY = value }, a value "enc:..."
+-- unmasked, or nil and why; the name of the file and its text after them
 local function secrets_of(dir)
     for _, name in ipairs({ "secrets.env", ".env" }) do
         local text, err = read_private(dir, name)
@@ -199,10 +204,74 @@ local function secrets_of(dir)
             if values_of == nil then
                 return nil, string.format("%s/%s, line %d: %s", dir, name, perr.line, perr.message)
             end
-            return values_of
+            for key, value in pairs(values_of) do
+                values_of[key] = mc.util.password_decode(value, SECRET_SALT)
+            end
+            return values_of, nil, name, text
         end
     end
-    return {}
+    return {}, nil, "secrets.env", ""
+end
+
+-- A value typed in the window, a token, a password, kept in secrets.env
+-- beside the file, masked, and not in the .http file: the name of it there,
+-- to be written as {{secret:NAME}}; nil when the user keeps the value in
+-- the file, false when the save is cancelled.  A value there already under
+-- some name is that name, asked of nobody.
+local function keep_secret(dir, value, name)
+    local secrets, err, file, text = secrets_of(dir)
+    if secrets == nil then
+        mc.ui.message(TITLE, err)
+        return false
+    end
+    for key, v in pairs(secrets) do
+        if v == value then
+            return key
+        end
+    end
+    local why = nil
+    while true do
+        local controls = {
+            { type = "label", text = "The value goes into " .. file .. " beside the file, masked," },
+            { type = "label", text = "and the request has {{secret:NAME}} in its place.  NAME:" },
+            { id = "name", type = "input", value = name, expand_x = true },
+        }
+        if why ~= nil then
+            table.insert(controls, 1, { type = "label", text = why })
+        end
+        controls[#controls + 1] = { type = "hbox", expand_x = true, controls = {
+            { type = "spacer", expand_x = true },
+            { id = "ok", type = "button", label = "&Secret", default = true },
+            { id = "plain", type = "button", label = "In the &file" },
+            { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+        } }
+        local r = mc.ui.dialog { title = TITLE, width = 66, controls = controls }
+        if r == nil or r.button == "cancel" then
+            return false
+        end
+        if r.button == "plain" then
+            return nil
+        end
+        name = r.values.name or ""
+        if not name:match("^[%a_][%w_]*$") then
+            why = "A NAME is letters, digits and _, not a digit first."
+        elseif secrets[name] ~= nil then
+            why = name .. " is in " .. file .. " already, with another value."
+        else
+            break
+        end
+    end
+    if text ~= "" and not text:match("\n$") then
+        text = text .. "\n"
+    end
+    text = text .. name .. "=" .. mc.util.password_encode(value, SECRET_SALT) .. "\n"
+    local _, werr = http:call("write_private", { path = dir .. "/" .. file, data = text })
+    if werr ~= nil then
+        mc.ui.message(TITLE, tostring(werr))
+        return false
+    end
+    warn_if_tracked(dir, file)
+    return name
 end
 
 -- The environments beside the file: { name = { var = { value, secret } } }, or nil and why
@@ -1547,5 +1616,6 @@ ui.attach {
     body_lines = function(result, body) return body_lines(result, body, true) end,
     environment = function() return environment end,
     choose_environment = function(dir) choose_environment(nil, dir) end,
+    keep_secret = keep_secret,
     history = history_lines,
 }

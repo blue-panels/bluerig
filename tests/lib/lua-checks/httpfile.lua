@@ -505,4 +505,9 @@ do
     assert(mc.util.password_decode(enc, "sftp") ~= "s3cr:t")
     assert(mc.util.password_decode("plain", "rest") == "plain")
     assert(mc.util.password_encode("", "rest") == nil)
+    -- the name offered for it: the host and what it is
+    local ui = require("ui")
+    assert(ui.secret_name("https://api.github.com/user", "bearer") == "API_GITHUB_COM_TOKEN")
+    assert(ui.secret_name("{{base}}/user", "basic") == "API_PASSWORD")
+    assert(ui.secret_name("http://127.0.0.1:8080/", "apikey") == "API_KEY")
 end

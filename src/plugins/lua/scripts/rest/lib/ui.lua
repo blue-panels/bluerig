@@ -663,9 +663,46 @@ local function fresh_current()
     return current()
 end
 
+-- The field of the authorization holding a secret: the token of Bearer, the
+-- password of Basic and Digest, the value of an API key
+local SECRET_FIELD = { bearer = "auth_1", basic = "auth_2", digest = "auth_2", apikey = "auth_2" }
+local SECRET_SUFFIX = { bearer = "TOKEN", basic = "PASSWORD", digest = "PASSWORD", apikey = "KEY" }
+
+-- The name a secret of a request is offered: its host and what it is
+function M.secret_name(url, auth)
+    local host = (url or ""):match("^%a[%w+.-]*://([^/:?#{}]+)") or ""
+    host = host:upper():gsub("[^%w]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    if host == "" or host:match("^%d") then
+        host = "API"
+    end
+    return host .. "_" .. (SECRET_SUFFIX[auth] or "SECRET")
+end
+
+-- A secret typed in the window goes into secrets.env, not into the file:
+-- the field gets {{secret:NAME}}.  FALSE when the save is cancelled
+local function keep_secrets(ui, f)
+    local auth = str(ui.auth_type)
+    local field = SECRET_FIELD[auth]
+    if field == nil then
+        return true
+    end
+    local value = str(ui[field])
+    if value == "" or value:find("{{", 1, true) then
+        return true
+    end
+    local name = st.api.keep_secret(st.dir_of(f.path), value, M.secret_name(str(ui.url), auth))
+    if name == false then
+        return false
+    end
+    if name ~= nil then
+        ui[field] = "{{secret:" .. name .. "}}"
+    end
+    return true
+end
+
 local function save(ui)
     local f = fresh_current()
-    if f == nil then
+    if f == nil or not keep_secrets(ui, f) then
         return
     end
     local new = apply(ui)
