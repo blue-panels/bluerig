@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdio.h>  // rename ()
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -129,6 +130,71 @@ http_file_read_private (const char *path, GError **error)
     }
     close (fd);
     return g_byte_array_free_to_bytes (data);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+gboolean
+http_file_write_private (const char *path, const void *data, gsize len, GError **error)
+{
+    struct stat st;
+    const char *p = (const char *) data;
+    char *tmp;
+    int fd, err;
+
+    // the file there: a link or a file of another is not written over
+    if (lstat (path, &st) == 0
+        && (!S_ISREG (st.st_mode) || S_ISLNK (st.st_mode) || st.st_uid != getuid ()))
+    {
+        g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_PERM,
+                     "%s is not a plain file of the user: the secrets are not written there", path);
+        return FALSE;
+    }
+    if (len > HTTP_PRIVATE_MAX)
+    {
+        g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "%s would be larger than %d bytes",
+                     path, HTTP_PRIVATE_MAX);
+        return FALSE;
+    }
+
+    tmp = g_strconcat (path, ".XXXXXX", (char *) NULL);
+    fd = g_mkstemp_full (tmp, O_WRONLY | O_CLOEXEC, 0600);
+    if (fd < 0)
+    {
+        err = errno;
+        g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (err), "%s: %s", path,
+                     g_strerror (err));
+        g_free (tmp);
+        return FALSE;
+    }
+    while (len > 0)
+    {
+        const ssize_t n = write (fd, p, len);
+
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n == 0)
+            errno = EIO;
+        if (n <= 0)
+            break;
+        p += n;
+        len -= (gsize) n;
+    }
+    err = len > 0 || fsync (fd) != 0 ? errno : 0;
+    if (close (fd) != 0 && err == 0)
+        err = errno;
+    if (err == 0 && rename (tmp, path) != 0)
+        err = errno;
+    if (err != 0)
+    {
+        (void) unlink (tmp);
+        g_set_error (error, G_FILE_ERROR, g_file_error_from_errno (err), "%s: %s", path,
+                     g_strerror (err));
+        g_free (tmp);
+        return FALSE;
+    }
+    g_free (tmp);
+    return TRUE;
 }
 
 /* --------------------------------------------------------------------------------------------- */

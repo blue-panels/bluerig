@@ -25,6 +25,11 @@
    G_FILE_ERROR_PERM when it is not safe. */
 GBytes *http_file_read_private (const char *path, GError **error);
 
+/* A file of secrets written whole, the user's alone (0600): through a file beside it renamed over
+   it, so it is never seen half written.  One there already must be a plain file of the user, not a
+   link.  FALSE with @error */
+gboolean http_file_write_private (const char *path, const void *data, gsize len, GError **error);
+
 /* The SHA-256 of a file of at most HTTP_PRIVATE_MAX bytes, in hex; NULL with @error */
 char *http_file_sha256 (const char *path, GError **error);
 

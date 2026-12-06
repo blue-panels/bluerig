@@ -519,6 +519,28 @@ test_files (void)
     g_assert_true (g_str_has_prefix (error->message, "missing"));
     g_clear_error (&error);
 
+    // a file of secrets written: the user's alone, over a file of the user, never over a link
+    g_assert_cmpint (unlink (secrets), ==, 0);
+    r = call_ok ("write_private",
+                 g_variant_new_parsed ("{'path': <%s>, 'data': <'K=enc:AA==\\n'>}", secrets));
+    g_variant_unref (r);
+    {
+        struct stat st;
+        char *text = NULL;
+
+        g_assert_cmpint (lstat (secrets, &st), ==, 0);
+        g_assert_cmpint (st.st_mode & 0777, ==, 0600);
+        g_assert_true (g_file_get_contents (secrets, &text, NULL, NULL));
+        g_assert_cmpstr (text, ==, "K=enc:AA==\n");
+        g_free (text);
+    }
+    g_assert_null (call ("write_private",
+                         g_variant_new_parsed ("{'path': <%s>, 'data': <'x'>}", link), &error));
+    g_assert_true (g_str_has_prefix (error->message, "unsafe"));
+    g_clear_error (&error);
+    r = call_ok ("read_private", g_variant_new_parsed ("{'path': <%s>}", secrets));
+    g_variant_unref (r);
+
     // where a file a request sends is: a link out of the directory is out
     g_assert_cmpint (g_mkdir (sub, 0700), ==, 0);
     g_assert_true (g_file_set_contents (inner, "x", -1, NULL));

@@ -792,6 +792,52 @@ http_call_read_private (GVariant *args, GError **error)
 /* --------------------------------------------------------------------------------------------- */
 
 static GVariant *
+http_call_write_private (GVariant *args, GError **error)
+{
+    const char *path = NULL;
+    GVariant *data;
+    GError *e = NULL;
+    gboolean ok;
+
+    data = args != NULL ? g_variant_lookup_value (args, "data", G_VARIANT_TYPE_BYTESTRING) : NULL;
+    if (data == NULL)
+        data = args != NULL ? g_variant_lookup_value (args, "data", G_VARIANT_TYPE_STRING) : NULL;
+    if (data == NULL || !g_variant_lookup (args, "path", "&s", &path))
+    {
+        if (data != NULL)
+            g_variant_unref (data);
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: path, the file of secrets, and data");
+        return NULL;
+    }
+    if (g_variant_is_of_type (data, G_VARIANT_TYPE_STRING))
+    {
+        gsize len = 0;
+        const char *text = g_variant_get_string (data, &len);
+
+        ok = http_file_write_private (path, text, len, &e);
+    }
+    else
+    {
+        gsize len = 0;
+        const void *bytes = g_variant_get_fixed_array (data, &len, 1);
+
+        ok = http_file_write_private (path, bytes, len, &e);
+    }
+    g_variant_unref (data);
+    if (!ok)
+    {
+        g_set_error (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "%s: %s",
+                     e->code == G_FILE_ERROR_PERM ? "unsafe" : "io", e->message);
+        g_error_free (e);
+        return NULL;
+    }
+    return http_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
 http_call_file_info (GVariant *args, GError **error)
 {
     const char *path = NULL, *root = NULL;
@@ -939,6 +985,8 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         return http_call_clear_cookies (p, args, error);
     if (strcmp (method, "read_private") == 0)
         return http_call_read_private (args, error);
+    if (strcmp (method, "write_private") == 0)
+        return http_call_write_private (args, error);
     if (strcmp (method, "file_info") == 0)
         return http_call_file_info (args, error);
     if (strcmp (method, "file_hash") == 0)
