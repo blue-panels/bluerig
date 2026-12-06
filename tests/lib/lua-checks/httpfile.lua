@@ -496,3 +496,13 @@ do
         assert(kept, value)
     end
 end
+
+-- a password masked: "enc:" and base64, back by the same salt only
+do
+    local enc = mc.util.password_encode("s3cr:t", "rest")
+    assert(enc:match("^enc:[%w+/=]+$") and not enc:find("s3cr", 1, true), enc)
+    assert(mc.util.password_decode(enc, "rest") == "s3cr:t")
+    assert(mc.util.password_decode(enc, "sftp") ~= "s3cr:t")
+    assert(mc.util.password_decode("plain", "rest") == "plain")
+    assert(mc.util.password_encode("", "rest") == nil)
+end
