@@ -103,7 +103,7 @@ end
 
 local function list_files(dir)
     local r = mc.process.run {
-        command = "find '" .. dir:gsub("'", "'\\''") .. "' -maxdepth 2 -name '*.http' -type f"
+        command = "find -H '" .. dir:gsub("'", "'\\''") .. "' -maxdepth 2 -name '*.http' -type f"
             .. " 2>/dev/null | LC_ALL=C sort",
         max_output = 256 * 1024,
     }
@@ -779,23 +779,22 @@ end
 local function new_request(id)
     local fi = tonumber((id or ""):match("^f?(%d+)")) or (st.sel and st.sel.file) or 1
     local target = st.files[fi]
-    if target ~= nil then
-        -- the end of the file as it is now: the editor may have saved it since
-        target.text = read(target.path) or target.text
-    end
-    if target == nil then
-        target = { path = st.dir .. "/requests.http", name = "requests.http", text = "" }
-    end
+    local path = target and target.path or st.dir .. "/requests.http"
     local name = ask("New request", "Its name, Folder / Name for a folder:", "New request")
     if name == nil or name == "" then
         return
     end
-    local new, line = httpfile.append(target.text, name, "GET", "https://")
-    if not write_file(target.path, new) then
+    local text, err, code = read(path)
+    if text == nil and not (target == nil and code == 2) then -- ENOENT
+        mc.ui.message("REST", "Cannot read " .. path .. ": " .. tostring(err))
+        return
+    end
+    local new, line = httpfile.append(text or "", name, "GET", "https://")
+    if not write_file(path, new) then
         return
     end
     load_files()
-    select_line(target.path, line)
+    select_line(path, line)
 end
 
 -- A command of curl pasted: its request in the window in place of the one
