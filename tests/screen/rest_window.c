@@ -254,6 +254,19 @@ START_TEST (test_params)
     key (KEY_DC);
     ck_assert_int_eq (rw->params->pairs->len, 0);
     ck_assert (!shown ("per_page"));
+
+    {
+        char *path = mc_config_get_full_path (MC_HISTORY_FILE);
+        char *history = NULL;
+
+        if (g_file_get_contents (path, &history, NULL, NULL))
+        {
+            ck_assert_ptr_null (strstr (history, "rest-pair-key"));
+            ck_assert_ptr_null (strstr (history, "rest-pair-value"));
+        }
+        g_free (history);
+        g_free (path);
+    }
 }
 END_TEST
 
@@ -789,6 +802,8 @@ END_TEST
 START_TEST (test_edit_in_editor)
 {
     rest_window_t *rw = request ();
+    Widget *first;
+    GVariant *answer;
     char *text;
 
     rest_window_set_body_mode (rw, REST_BODY_RAW);
@@ -800,6 +815,7 @@ START_TEST (test_edit_in_editor)
     // the file window in front, of the name of the type of the body
     ck_assert ((void *) GROUP (dlg)->current->data != (void *) rw);
     ck_shown ("body.json");
+    first = WIDGET (GROUP (dlg)->current->data);
     ck_assert (rw->locked[0]);
     ck_assert (rw->body_raw->read_only);
 
@@ -809,6 +825,28 @@ START_TEST (test_edit_in_editor)
     text = textarea_get_text (rw->body_raw);
     ck_assert_str_eq (text, "{\"a\": 1},");
     g_free (text);
+
+    answer = mc_service_call ("rest-ui", "set_request",
+                              g_variant_new_parsed ("{'id': <'1:2'>, 'body_mode': <'raw'>, "
+                                                    "'body': <'{\"b\": 2}'>}"),
+                              NULL);
+    ck_assert_ptr_nonnull (answer);
+    g_variant_unref (answer);
+    widget_select (WIDGET (rw));
+    rest_window_show_page (rw, REST_PAGE_BODY);
+    widget_select (WIDGET (rw->pages[REST_PAGE_BODY]));
+    widget_select (WIDGET (rw->body_raw));
+    key (KEY_F (4));
+    ck_assert (WIDGET (GROUP (dlg)->current->data) != first);
+    ck_assert (rw->locked[0]);
+    widget_select (first);
+    key (KEY_END);
+    type ("x");
+    key (KEY_F (2));
+    text = textarea_get_text (rw->body_raw);
+    ck_assert_str_eq (text, "{\"b\": 2}");
+    g_free (text);
+    ck_assert (rw->locked[0]);
 }
 END_TEST
 

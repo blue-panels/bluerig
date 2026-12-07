@@ -108,6 +108,7 @@ typedef struct
 {
     char *path;
     int area;  // index of the field in the window of the request; -1: a text to be read
+    gboolean attached;
 } rest_edit_t;
 
 typedef struct
@@ -125,6 +126,7 @@ typedef struct
     char *body_name;
     char *body_text;
     guint body_seq;  // of the response of body_text: its file in the editor is its own
+    guint edit_seq;
     // the wheel of a request that goes: a thread writes a tick to a pipe the loop of the editor
     // reads
     GThread *ticker;
@@ -405,8 +407,6 @@ rest_edit_free (gpointer data)
     rest_edit_t *e = (rest_edit_t *) data;
 
     (void) unlink (e->path);
-    // a response has a directory of its own, the fields that of the plugin
-    if (e->area < 0)
     {
         char *dir = g_path_get_dirname (e->path);
 
@@ -463,7 +463,24 @@ rest_edit_open (rest_t *r, int area, const char *name, const char *text)
         return;
     }
     if (area >= 0)
-        path = g_build_filename (r->tmp_dir, name, (char *) NULL);
+    {
+        char *dir;
+        guint i;
+
+        for (i = 0; i < r->edits->len; i++)
+        {
+            e = g_ptr_array_index (r->edits, i);
+            if (e->attached && e->area == area)
+            {
+                (void) r->host->open_file (r->host, e->path);
+                return;
+            }
+        }
+        dir = g_strdup_printf ("%s/field-%u", r->tmp_dir, ++r->edit_seq);
+        (void) g_mkdir (dir, 0700);
+        path = g_build_filename (dir, name, (char *) NULL);
+        g_free (dir);
+    }
     else
     {
         /* a response in a directory of its own: the window of the one before, open in the
@@ -482,6 +499,13 @@ rest_edit_open (rest_t *r, int area, const char *name, const char *text)
         {
             r->host->message (r->host, D_ERROR, _ ("REST client"), error->message);
             g_error_free (error);
+            if (area >= 0)
+            {
+                char *dir = g_path_get_dirname (path);
+
+                (void) rmdir (dir);
+                g_free (dir);
+            }
             g_free (path);
             return;
         }
@@ -490,12 +514,18 @@ rest_edit_open (rest_t *r, int area, const char *name, const char *text)
             e = g_new0 (rest_edit_t, 1);
             e->path = g_strdup (path);
             e->area = area;
+            e->attached = area >= 0;
             g_ptr_array_add (r->edits, e);
         }
     }
     if (area >= 0 && r->request != NULL)
         rest_window_lock_area (r->request, area, TRUE);
-    (void) r->host->open_file (r->host, path);
+    if (!r->host->open_file (r->host, path) && area >= 0)
+    {
+        if (r->request != NULL)
+            rest_window_lock_area (r->request, area, FALSE);
+        g_ptr_array_remove (r->edits, e);
+    }
     g_free (path);
 }
 
@@ -509,7 +539,7 @@ rest_edit_saved (rest_t *r, const char *path)
     WTextArea *area;
     char *text = NULL;
 
-    if (e == NULL || e->area < 0 || r->request == NULL)
+    if (e == NULL || !e->attached || r->request == NULL)
         return;
     area = rest_window_area (r->request, e->area);
     if (area == NULL || !g_file_get_contents (e->path, &text, NULL, NULL))
@@ -575,7 +605,17 @@ rest_request_destroyed (rest_window_t *rw, void *data)
     rest_t *r = (rest_t *) data;
 
     if (r->request == rw)
+    {
+        guint i;
+
+        for (i = 0; i < r->edits->len; i++)
+        {
+            rest_edit_t *e = g_ptr_array_index (r->edits, i);
+
+            e->attached = FALSE;
+        }
         r->request = NULL;
+    }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -885,24 +925,20 @@ rest_set_request (rest_t *r, GVariant *args)
     GVariant *request = rest_request_variant (args);
     char *id = rest_dup_string (request, "id");
 
-    /* another request: the fields of the one before open in the editor are of it, not of this
-       one; their files are left to the editor, the fields are the user's again */
-    if (g_strcmp0 (id, r->shown_id) != 0)
+    // The displayed fields are replaced. Existing editor windows keep their own text.
     {
-        guint i = 0;
+        guint i;
 
-        while (i < r->edits->len)
+        for (i = 0; i < r->edits->len; i++)
         {
-            const rest_edit_t *e = g_ptr_array_index (r->edits, i);
+            rest_edit_t *e = g_ptr_array_index (r->edits, i);
 
-            if (e->area >= 0)
+            if (e->attached)
             {
                 if (r->request != NULL)
                     rest_window_lock_area (r->request, e->area, FALSE);
-                g_ptr_array_remove_index (r->edits, i);
+                e->attached = FALSE;
             }
-            else
-                i++;
         }
     }
     g_free (r->shown_id);
@@ -1268,7 +1304,7 @@ rest_plugin_file_close (void *plugin_data, void *edit)
     e = rest_edit_find (r, path, &i);
     if (e != NULL)
     {
-        if (e->area >= 0 && r->request != NULL)
+        if (e->attached && r->request != NULL)
             rest_window_lock_area (r->request, e->area, FALSE);
         g_ptr_array_remove_index (r->edits, i);
     }
