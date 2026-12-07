@@ -611,3 +611,19 @@ do
     local fields = ui.to_ui({ text = text, path = "/a.http" }, file.requests[1], "1:1")
     assert(fields.auth_type == "none" and fields.headers[1].value == raw)
 end
+
+do
+    local imported = assert(im.postman([[
+        {"item":[{"name":"Raw","request":{"url":"https://example.test",
+          "header":[{"key":"content-type","value":"application/vnd.example+json"}],
+          "body":{"mode":"raw","raw":"{}","options":{"raw":{"language":"json"}}}}},
+        {"name":"Multipart","request":{"url":"https://example.test",
+          "header":[{"key":"Content-Type","value":"multipart/form-data; boundary=old"}],
+          "body":{"mode":"formdata","formdata":[{"key":"field","value":"value"}]}}}]}
+    ]]))
+    local file = parse(imported.http)
+    assert(#file.requests[1].headers == 1)
+    assert(file.requests[1].headers[1].value == "application/vnd.example+json")
+    assert(#file.requests[2].headers == 1)
+    assert(file.requests[2].headers[1].value == "multipart/form-data; boundary=BOUNDARY")
+end

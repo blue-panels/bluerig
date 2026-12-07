@@ -251,14 +251,24 @@ local function postman_items(items, prefix, out, lost, scripts, inherited_auth)
                 elseif why ~= nil then
                     lost[#lost + 1] = where .. ": " .. why
                 end
+                local body_headers, body = postman_body(req.body, lost, where)
+                local content_type
                 for _, h in ipairs(is_table(req.header) and req.header or {}) do
                     if h.disabled ~= true and str(h.key) ~= nil then
-                        lines[#lines + 1] = one_line(h.key .. ": " .. (str(h.value) or ""))
+                        local line = one_line(h.key .. ": " .. (str(h.value) or ""))
+                        if h.key:lower():match("^%s*content%-type%s*$") then
+                            content_type = content_type or line
+                        else
+                            lines[#lines + 1] = line
+                        end
                     end
                 end
-                local body_headers, body = postman_body(req.body, lost, where)
-                for _, h in ipairs(body_headers) do
-                    lines[#lines + 1] = h
+                if body_headers[1] and body_headers[1]:match("^Content%-Type: multipart/") then
+                    -- The boundary must match the generated body.
+                    content_type = body_headers[1]
+                end
+                if content_type or body_headers[1] then
+                    lines[#lines + 1] = content_type or body_headers[1]
                 end
                 if body ~= nil and body ~= "" then
                     lines[#lines + 1] = ""
