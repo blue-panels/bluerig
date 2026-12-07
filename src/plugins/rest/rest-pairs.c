@@ -105,10 +105,10 @@ rest_pairs_dialog (const rest_pairs_t *page, rest_pair_t *pair)
 
     {
         quick_widget_t widgets[] = {
-            QUICK_LABELED_INPUT (_ ("Key:"), input_label_above, pair->key, "rest-pair-key", &key,
-                                 NULL, FALSE, FALSE, INPUT_COMPLETE_NONE),
-            QUICK_LABELED_INPUT (_ ("Value:"), input_label_above, pair->value, "rest-pair-value",
-                                 &value, NULL, FALSE, FALSE, INPUT_COMPLETE_NONE),
+            QUICK_LABELED_INPUT (_ ("Key:"), input_label_above, pair->key, NULL, &key, NULL, FALSE,
+                                 FALSE, INPUT_COMPLETE_NONE),
+            QUICK_LABELED_INPUT (_ ("Value:"), input_label_above, pair->value, NULL, &value, NULL,
+                                 FALSE, FALSE, INPUT_COMPLETE_NONE),
             QUICK_CHECKBOX (_ ("&On: sent with the request"), &on, NULL),
             QUICK_BUTTONS_OK_CANCEL,
             QUICK_END,

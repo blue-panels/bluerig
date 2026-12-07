@@ -1218,7 +1218,7 @@ rest_window_new (const WRect *r)
     // the request line; the coordinates are those in the window
     rw->method = button_new (1, 2, REST_B_METHOD, NORMAL_BUTTON, "GET", rest_window_button);
     rest_add (g, rw->method, WPOS_KEEP_LEFT | WPOS_KEEP_TOP);
-    rw->url = input_new (1, url_x, input_colors, MAX (send_x - 1 - url_x, 4), "", "rest-url",
+    rw->url = input_new (1, url_x, input_colors, MAX (send_x - 1 - url_x, 4), "", NULL,
                          INPUT_COMPLETE_NONE);
     rest_add (g, rw->url, WPOS_KEEP_HORZ | WPOS_KEEP_TOP);
     rw->send = button_new (1, send_x, REST_B_SEND, NORMAL_BUTTON, _ ("&Send"), rest_window_button);
