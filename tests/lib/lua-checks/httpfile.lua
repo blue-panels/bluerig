@@ -568,3 +568,9 @@ assert(req.directives["no-redirect"] == "" and #req.headers == 0 and req.body ==
 local appended, line = hf.append("GET /first\r\n", "Second", "GET", "/second")
 assert(appended == "GET /first\r\n\r\n### Second\r\nGET /second\r\n")
 assert(parse(appended).requests[2].line == line)
+
+local duplicates = parse("### Same\nGET /a\n\n### Same\nGET /a\n\n### Same\nPOST /a\n")
+assert(hf.unique_index(duplicates, duplicates.requests[1]) == nil)
+assert(hf.unique_index(duplicates, duplicates.requests[2]) == nil)
+assert(hf.unique_index(duplicates, duplicates.requests[3]) == 3)
+assert(hf.unique_index(duplicates, { name = "Other", method = "GET", url = "/a" }) == nil)

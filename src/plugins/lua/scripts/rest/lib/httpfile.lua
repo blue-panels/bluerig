@@ -246,6 +246,21 @@ function M.parse(text)
     return { vars = vars, requests = requests }
 end
 
+-- Find a request by its name, method and URL when exactly one request matches.
+function M.unique_index(file, request)
+    local index
+    for i, candidate in ipairs(file.requests) do
+        if candidate.name == request.name and candidate.method == request.method
+            and candidate.url == request.url then
+            if index ~= nil then
+                return nil
+            end
+            index = i
+        end
+    end
+    return index
+end
+
 -- The request at the line of the cursor; nil and a message when none is.
 function M.at(file, line)
     for _, request in ipairs(file.requests) do

@@ -139,8 +139,8 @@ local function files_changed(before, after)
     return false
 end
 
--- The id in the files read again of the request of id in those before:
--- the same file, the same name, or nil when it is gone
+-- Match by position in an unchanged file. After an edit, both versions must
+-- identify the request uniquely.
 local function same_request(before, id)
     local fi, ri = (id or ""):match("^(%d+):(%d+)$")
     local f = fi and before[tonumber(fi)]
@@ -150,11 +150,11 @@ local function same_request(before, id)
     end
     for nfi, nf in ipairs(st.files) do
         if nf.path == f.path then
-            for nri, nr in ipairs(nf.parsed.requests) do
-                if nr.name == r.name and nr.method == r.method and nr.url == r.url then
-                    return nfi .. ":" .. nri
-                end
+            if nf.text == f.text then
+                return nfi .. ":" .. ri
             end
+            local index = httpfile.unique_index(f.parsed, r) and httpfile.unique_index(nf.parsed, r)
+            return index and (nfi .. ":" .. index)
         end
     end
     return nil
@@ -666,6 +666,12 @@ local function fresh_id(id)
     load_files()
     if files_changed(before, st.files) then
         id = same_request(before, id)
+        if st.sel ~= nil then
+            local selected = same_request(before, st.sel.file .. ":" .. st.sel.req)
+            if not select_id(selected) then
+                st.sel = nil
+            end
+        end
         show_tree()
     end
     return id
@@ -680,7 +686,7 @@ local function fresh_current()
             mc.ui.message("REST", "The collection file could not be read")
             return nil
         end
-        return { path = st.draft.path, name = st.draft.file, text = text or "" }
+        return { path = st.draft.path, name = st.draft.file, text = text or "", missing = text == nil }
     end
     if st.sel == nil then
         mc.ui.message("REST", "No request: choose one in Collections, or F3 there for a new one")
@@ -738,13 +744,16 @@ local function save(ui)
     if f == nil or not keep_secrets(ui, f) then
         return
     end
+    local text, _, code = read(f.path)
+    if (f.missing and code ~= 2) or (not f.missing and text ~= f.text) then -- ENOENT
+        mc.ui.message("REST", "The collection changed. Choose the request again in Collections")
+        return
+    end
     local new, req = apply(ui, f)
     if new ~= nil and write_file(f.path, new) then
         load_files()
-        if st.draft ~= nil then
-            st.draft = nil
-            select_line(f.path, req.line)
-        end
+        st.sel, st.draft = nil, nil
+        select_line(f.path, req.line)
         show_tree()
         show_request()
         mc.ui.status("REST: saved in " .. f.name)
@@ -845,12 +854,22 @@ local function delete_request(id)
     local fi, ri = (id or ""):match("^(%d+):(%d+)$")
     local f = fi and st.files[tonumber(fi)]
     local r = f and f.parsed.requests[tonumber(ri)]
-    if r == nil or not confirm("Delete", "Delete the request " .. (r.name or r.url) .. "?") then
+    if r == nil then
+        mc.ui.message("REST", "The collection changed. Choose the request again in Collections")
+        return
+    end
+    if not confirm("Delete", "Delete the request " .. (r.name or r.url) .. "?") then
+        return
+    end
+    if read(f.path) ~= f.text then
+        fresh_id(id)
+        mc.ui.message("REST", "The collection changed. Choose the request again in Collections")
         return
     end
     if write_file(f.path, httpfile.remove(f.text, r)) then
         st.sel = nil
         load_files()
+        return true
     end
 end
 
@@ -880,12 +899,7 @@ local function on_event(args)
     if what == "tree" then
         -- the row of the tree is of the files as they were: changed since, the
         -- tree is made again and the request found in them as they are
-        local before, id = st.files, args.id
-        load_files()
-        if files_changed(before, st.files) then
-            id = same_request(before, id)
-            show_tree()
-        end
+        local id = fresh_id(args.id)
         if select_id(id) then
             st.draft = nil
             show_request()
@@ -918,10 +932,11 @@ local function on_event(args)
         -- the new request in front, to be filled
         rest:call("open", {})
     elseif what == "delete" then
-        st.draft = nil
-        delete_request(args.id)
-        show_tree()
-        show_request()
+        if delete_request(args.id) then
+            st.draft = nil
+            show_tree()
+            show_request()
+        end
     end
 end
 
@@ -960,11 +975,7 @@ function M.select_at(path, line)
     if st == nil or st.dir == nil then
         return false
     end
-    local before = st.files
-    load_files()
-    if files_changed(before, st.files) then
-        show_tree()
-    end
+    fresh_id()
     for fi, f in ipairs(st.files) do
         if f.path == path then
             local r = httpfile.at(f.parsed, line)
