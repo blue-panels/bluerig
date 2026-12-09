@@ -60,6 +60,7 @@ local report = nil    -- the id of the window of the report of a run
 local values = {}     -- the values the user gave for {{name}}
 local given = {}      -- the values given on by ">> name = ..." of the requests before
 local environment = nil  -- the name of the environment chosen
+local environment_dir = nil  -- where it was chosen
 local allowed = {}    -- the files out of their directory the user let go, by real path
 local warned = {}     -- the files of secrets told to be in git
 local run = nil       -- { queue, file, dir, path, results }: the requests of a file, in turn
@@ -616,7 +617,7 @@ end
 -- The arguments of start for a request of a file, asking for what is
 -- missing; nil and the message to show when it cannot go.  opts for a command
 -- of curl: raw_auth, and mask for the secrets as their {{names}}
-local function prepare(file, request, dir, opts)
+local function prepare(file, request, dir, path, opts)
     opts = opts or {}
     local secrets, serr = nil, nil
     local function secret(key)
@@ -640,10 +641,20 @@ local function prepare(file, request, dir, opts)
         if envs == nil then
             return nil, eerr
         end
-        if envs[environment] == nil then
+        vars = envs[environment]
+        if vars == nil and environment_dir ~= nil and environment_dir ~= dir and path ~= nil then
+            local location = http:call("file_info", { path = path, root = environment_dir })
+            if location ~= nil and location.inside then
+                envs, eerr = environments_of(environment_dir)
+                if envs == nil then
+                    return nil, eerr
+                end
+                vars = envs[environment]
+            end
+        end
+        if vars == nil then
             return nil, "no environment " .. environment .. " beside the file"
         end
-        vars = envs[environment]
     end
     local typed = values
     local env = os.getenv
@@ -762,7 +773,7 @@ end
 
 local function start(file, request, dir, path, extra)
     request = graphql_request(request)
-    local spec, display = prepare(file, request, dir)
+    local spec, display = prepare(file, request, dir, path)
     if spec == nil then
         return nil, display
     end
@@ -1339,6 +1350,7 @@ local function choose_environment(editor, in_dir)
         return
     end
     environment = names[tonumber(r.values.env:sub(2)) or 0]
+    environment_dir = environment ~= nil and dir or nil
     mc.ui.status(TITLE .. ": environment " .. (environment or "none"))
 end
 
@@ -1551,7 +1563,7 @@ mc.macro {
 -- Commands of curl
 
 -- A request as a command of curl in the clipboard
-local function copy_curl(file, request, dir)
+local function copy_curl(file, request, dir, path)
     request = graphql_request(request)
     -- a body that is a file is named in the command, not read into it
     local body_file = nil
@@ -1565,7 +1577,7 @@ local function copy_curl(file, request, dir)
         request, body_file = copy, true
     end
     local function command(mask)
-        local spec, err = prepare(file, request, dir, { raw_auth = true, mask = mask })
+        local spec, err = prepare(file, request, dir, path, { raw_auth = true, mask = mask })
         if spec == nil then
             return nil, err
         end
@@ -1685,7 +1697,8 @@ mc.macro {
             if request == nil then
                 mc.ui.status(TITLE .. ": " .. err)
             else
-                copy_curl(file, request, dir_of(editor:path()))
+                local path = editor:path()
+                copy_curl(file, request, dir_of(path), path)
             end
             return mc.CONSUME
         end
@@ -1695,7 +1708,7 @@ mc.macro {
         end
         local file, request, path = ui.request_now()
         if file ~= nil then
-            copy_curl(file, request, dir_of(path))
+            copy_curl(file, request, dir_of(path), path)
         end
         return mc.CONSUME
     end,
