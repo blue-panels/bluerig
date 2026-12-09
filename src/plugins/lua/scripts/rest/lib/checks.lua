@@ -184,6 +184,9 @@ local function subject(response, text)
         if node == nil then
             return nil, rest, why
         end
+        if node.t == "number" then
+            return node.raw, rest
+        end
         local value = M.value_of(node)
         if type(value) == "table" and value ~= M.NULL then
             return node.t == "array" and "[array]" or "{object}", rest
@@ -195,6 +198,51 @@ end
 
 local function unquote(s)
     return s:match('^"(.*)"$') or s:match("^'(.*)'$") or s
+end
+
+-- A decimal's sign, significant digits and the position of its decimal point.
+local function decimal(text)
+    local mantissa, exponent = text:match("^([+-]?[%d.]+)[eE]([+-]?%d+)$")
+    mantissa = mantissa or text
+    local sign, whole, fraction = mantissa:match("^([+-]?)(%d*)%.?(%d*)$")
+    if whole == nil or #whole + #fraction == 0 then
+        return nil
+    end
+    local digits = whole .. fraction
+    local first = digits:find("[1-9]")
+    if first == nil then
+        return 0, "", 0
+    end
+    local power = tonumber(exponent or "0")
+    if power < -math.maxinteger // 2 or power > math.maxinteger // 2 then
+        return nil, nil, nil, true
+    end
+    return sign == "-" and -1 or 1, digits:sub(first):gsub("0+$", ""), #whole - first + 1 + power
+end
+
+local function numeric_order(a, b)
+    local sa, da, ea, unsupported_a = decimal(a)
+    local sb, db, eb, unsupported_b = decimal(b)
+    if sa == nil or sb == nil then
+        if unsupported_a or unsupported_b then
+            return nil
+        end
+        local na, nb = tonumber(a), tonumber(b)
+        if na ~= nil and nb ~= nil then
+            return na == nb and 0 or (na < nb and -1 or 1)
+        end
+        return nil
+    end
+    if sa ~= sb then
+        return sa < sb and -1 or 1
+    end
+    if ea ~= eb then
+        return (ea < eb and -1 or 1) * sa
+    end
+    if da ~= db then
+        return (da < db and -1 or 1) * sa
+    end
+    return 0
 end
 
 -- Whether a check holds: true, or false and what was found.
@@ -214,18 +262,18 @@ function M.check(response, text)
         return false, "an operator is missing"
     end
     expected = unquote(expected)
-    local a, b = tonumber(value), tonumber(expected)
+    local order = numeric_order(value, expected)
     local holds
     if op == "==" then
-        holds = (a ~= nil and b ~= nil) and a == b or value == expected
+        holds = order == 0 or value == expected
     elseif op == "!=" then
-        holds = not ((a ~= nil and b ~= nil) and a == b or value == expected)
+        holds = not (order == 0 or value == expected)
     elseif op == "<" or op == "<=" or op == ">" or op == ">=" then
-        if a == nil or b == nil then
+        if order == nil then
             return false, "not numbers: " .. value .. " " .. op .. " " .. expected
         end
-        holds = (op == "<" and a < b) or (op == "<=" and a <= b) or (op == ">" and a > b)
-            or (op == ">=" and a >= b)
+        holds = (op == "<" and order < 0) or (op == "<=" and order <= 0)
+            or (op == ">" and order > 0) or (op == ">=" and order >= 0)
     elseif op == "contains" then
         holds = value:find(expected, 1, true) ~= nil
     elseif op == "matches" then

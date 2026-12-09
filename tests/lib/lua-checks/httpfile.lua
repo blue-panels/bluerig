@@ -627,3 +627,12 @@ do
     assert(#file.requests[2].headers == 1)
     assert(file.requests[2].headers[1].value == "multipart/form-data; boundary=BOUNDARY")
 end
+
+do
+    local response = { body = '{"id":922337203685477580801,"decimal":1.00000000000000000001}' }
+    assert(ck.give(response, "json $.id") == "922337203685477580801")
+    assert(ck.check(response, "json $.id > 922337203685477580800"))
+    assert(not ck.check(response, "json $.id == 922337203685477580800"))
+    assert(ck.check(response, "json $.id == 9.22337203685477580801e20"))
+    assert(ck.check(response, "json $.decimal > 1"))
+end
