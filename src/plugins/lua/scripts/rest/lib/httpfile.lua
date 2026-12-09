@@ -501,18 +501,31 @@ M.lines = split_lines
 -- The lines of a request from its request line to the end of its block:
 -- the request line, the headers and those off ("#- Name: value"), the body
 -- as it is, the checks.
-function M.format(request)
+function M.format(request, comments)
     local out = { request.method .. " " .. request.url
         .. (request.version ~= nil and (" HTTP/" .. request.version) or "") }
+    local count, next_comment = 0, 1
+    local function put_comments(limit)
+        while comments and comments[next_comment] and comments[next_comment].after <= limit do
+            out[#out + 1] = comments[next_comment].text
+            next_comment = next_comment + 1
+        end
+    end
+    local function put_header(line)
+        put_comments(count)
+        out[#out + 1] = line
+        count = count + 1
+    end
     for _, h in ipairs(request.headers) do
-        out[#out + 1] = h.name .. ": " .. h.value
+        put_header(h.name .. ": " .. h.value)
     end
     for _, h in ipairs(request.headers_off or {}) do
-        out[#out + 1] = "#- " .. h.name .. ": " .. h.value
+        put_header("#- " .. h.name .. ": " .. h.value)
     end
     for _, p in ipairs(request.params_off or {}) do
-        out[#out + 1] = "#- ?" .. p.name .. "=" .. p.value
+        put_header("#- ?" .. p.name .. "=" .. p.value)
     end
+    put_comments(math.huge)
     if request.body ~= nil and request.body ~= "" then
         out[#out + 1] = ""
         out[#out + 1] = request.body
@@ -635,7 +648,20 @@ function M.write(text, request)
     local scripts = request.scripts or {}
     script_lines(out, "pre", scripts.pre)
     script_lines(out, "post", scripts.post)
-    local block = (#out > 0 and (table.concat(out, "\n") .. "\n") or "") .. M.format(request)
+    local comments, count = {}, 0
+    for i = request.line + 1, last do
+        local line = strip_end(lines[i])
+        if is_blank(line) or line:match("^%?%?%s") or line:match("^>>%s") then
+            break
+        end
+        if is_comment(line) and not line:match("^#%-%s*%?")
+            and not line:match("^#%-%s*[^:%s?]+%s*:") then
+            comments[#comments + 1] = { after = count, text = line }
+        else
+            count = count + 1
+        end
+    end
+    local block = (#out > 0 and (table.concat(out, "\n") .. "\n") or "") .. M.format(request, comments)
     if last < #lines then
         block = block .. "\n"
     end

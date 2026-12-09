@@ -574,3 +574,11 @@ assert(hf.unique_index(duplicates, duplicates.requests[1]) == nil)
 assert(hf.unique_index(duplicates, duplicates.requests[2]) == nil)
 assert(hf.unique_index(duplicates, duplicates.requests[3]) == 3)
 assert(hf.unique_index(duplicates, { name = "Other", method = "GET", url = "/a" }) == nil)
+
+do
+    local text = "POST /a\r\n# First\r\nX-One: yes\r\n  // Keep this\r\n"
+        .. "X-Two: no\r\n# Last\r\n\r\nBody\r\n"
+    local request = parse(text).requests[1]
+    request.headers[2].value = "yes"
+    assert(hf.write(text, request) == text:gsub("X%-Two: no", "X-Two: yes"))
+end
