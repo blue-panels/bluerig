@@ -201,7 +201,7 @@ local function split_url(url)
         local k, v = part:match("^([^=]*)=?(.*)$")
         list[#list + 1] = { on = true, name = k, value = v }
     end
-    return base or url, list
+    return (base or url) .. (url:match("#.*$") or ""), list
 end
 
 local function header_index(headers, name)
@@ -310,7 +310,9 @@ function M.to_ui(f, req, id)
         elseif (ctype or ""):lower():find("x-www-form-urlencoded", 1, true) then
             ui.body_mode = "form"
             for part in body:gsub("%s+$", ""):gmatch("[^&]+") do
-                local k, v = part:match("^([^=]*)=?(.*)$")
+                -- a variable of the loop is read only in Lua 5.5
+                local pair = part:gsub("%+", "%%20")
+                local k, v = pair:match("^([^=]*)=?(.*)$")
                 ui.form[#ui.form + 1] = { on = true, name = k, value = v }
             end
         else
@@ -370,14 +372,18 @@ function M.from_ui(ui, base)
     local query = {}
     for _, p in ipairs(pairs_of(ui.params)) do
         if p.on then
-            query[#query + 1] = p.name .. (p.value ~= "" and ("=" .. p.value) or "")
+            query[#query + 1] = httpfile.encode_component(p.name, true)
+                .. (p.value ~= "" and ("=" .. httpfile.encode_component(p.value, true)) or "")
         else
             req.params_off[#req.params_off + 1] = { name = p.name, value = p.value }
         end
     end
     local url = str(ui.url)
     if #query > 0 then
+        local fragment = url:match("#.*$") or ""
+        url = url:sub(1, #url - #fragment)
         url = url .. (url:find("?", 1, true) and "&" or "?") .. table.concat(query, "&")
+            .. fragment
     end
     req.url = url ~= "" and url or "/"
 
@@ -413,7 +419,7 @@ function M.from_ui(ui, base)
         local parts = {}
         for _, p in ipairs(pairs_of(ui.form)) do
             if p.on then
-                parts[#parts + 1] = p.name .. "=" .. p.value
+                parts[#parts + 1] = httpfile.encode_component(p.name) .. "=" .. httpfile.encode_component(p.value)
             end
         end
         req.body = table.concat(parts, "&")

@@ -582,3 +582,15 @@ do
     request.headers[2].value = "yes"
     assert(hf.write(text, request) == text:gsub("X%-Two: no", "X-Two: yes"))
 end
+
+do
+    local ui = require("ui")
+    local request = ui.from_ui({
+        url = "https://example.test/path#top",
+        params = { { true, "a b", "x&y" }, { true, "from", "{{name}}" } },
+        body_mode = "form",
+        form = { { true, "a&b", "x+=y" }, { true, "escaped", "%2F" } },
+    })
+    assert(request.url == "https://example.test/path?a%20b=x%26y&from={{name}}#top")
+    assert(request.body == "a%26b=x%2B%3Dy&escaped=%2F")
+end

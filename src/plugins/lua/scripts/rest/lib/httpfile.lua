@@ -498,6 +498,24 @@ end
 -- The lines of a text, each with its end.
 M.lines = split_lines
 
+-- Encode a query or form component, keeping existing escapes and variables.
+function M.encode_component(text, keep_plus)
+    local out, i = {}, 1
+    while i <= #text do
+        local token = text:match("^%%%x%x", i) or text:match("^{{[^{}]+}}", i)
+        if token == nil then
+            local char = text:sub(i, i)
+            token = (char:match("^[A-Za-z0-9._~-]$") or (keep_plus and char == "+")) and char
+                or string.format("%%%02X", char:byte())
+            i = i + 1
+        else
+            i = i + #token
+        end
+        out[#out + 1] = token
+    end
+    return table.concat(out)
+end
+
 -- The lines of a request from its request line to the end of its block:
 -- the request line, the headers and those off ("#- Name: value"), the body
 -- as it is, the checks.
