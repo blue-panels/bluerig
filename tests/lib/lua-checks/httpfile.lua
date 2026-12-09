@@ -594,3 +594,20 @@ do
     assert(request.url == "https://example.test/path?a%20b=x%26y&from={{name}}#top")
     assert(request.body == "a%26b=x%2B%3Dy&escaped=%2F")
 end
+
+do
+    local ui = require("ui")
+    local text = 'GET https://example.test\nAuthorization: Digest user {{secret:PASS}}\n'
+    local file = parse(text)
+    local spec = assert(hf.resolve(file, file.requests[1], {
+        secret = function() return "=part one,two" end,
+    }))
+    assert(spec.auth.user == "user" and spec.auth.password == "=part one,two" and #spec.headers == 0)
+    local raw = 'Digest username="user", realm="test"'
+    text = "GET https://example.test\nAuthorization: " .. raw .. "\n"
+    file = parse(text)
+    spec = assert(hf.resolve(file, file.requests[1]))
+    assert(spec.auth == nil and spec.headers[1].value == raw)
+    local fields = ui.to_ui({ text = text, path = "/a.http" }, file.requests[1], "1:1")
+    assert(fields.auth_type == "none" and fields.headers[1].value == raw)
+end

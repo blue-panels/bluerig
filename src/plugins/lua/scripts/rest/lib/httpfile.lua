@@ -359,6 +359,16 @@ end
 -- Returns the arguments of start, and { url } as the user may see it: the
 -- secrets in it as their {{names}}.  nil and { line, message, missing } when
 -- something is missing; missing is a name the user may give a value for.
+-- Digest challenge credentials use a user and a password. A complete Digest
+-- header starts with an auth parameter and passes through as a header.
+function M.digest_credentials(value)
+    local rest = value:match("^[Dd][Ii][Gg][Ee][Ss][Tt]%s+(.*)$")
+    if rest == nil or rest:match("^[%w_-]+=") then
+        return nil
+    end
+    return rest:match("^(%S+)%s(.*)$")
+end
+
 function M.resolve(file, request, opts)
     opts = opts or {}
     local session = opts.session or {}
@@ -430,26 +440,32 @@ function M.resolve(file, request, opts)
     end
     local multipart = false
     for _, h in ipairs(request.headers) do
-        local value
-        value, err = M.expand(h.value, lookup)
-        if value == nil then
-            return failed(h.line, err)
+        local name = h.name:lower()
+        local user, password
+        if name == "authorization" then
+            user, password = M.digest_credentials(h.value)
         end
-        if h.name:lower() == "content-type" and value:lower():match("^multipart/") then
-            multipart = true
-        end
-        local digest_user, digest_password
-        if h.name:lower() == "authorization" then
-            -- "Digest user password", two words; a header of Digest itself stays as it is
-            digest_user, digest_password = value:match("^[Dd][Ii][Gg][Ee][Ss][Tt]%s+([^%s=,]+)%s+([^%s=,]+)%s*$")
-            if not opts.raw_auth then
+        if user ~= nil then
+            user, err = M.expand(user, lookup)
+            if user == nil then
+                return failed(h.line, err)
+            end
+            password, err = M.expand(password, lookup)
+            if password == nil then
+                return failed(h.line, err)
+            end
+            out.auth = { type = "digest", user = user, password = password }
+        else
+            local value
+            value, err = M.expand(h.value, lookup)
+            if value == nil then
+                return failed(h.line, err)
+            end
+            if name == "content-type" and value:lower():match("^multipart/") then
+                multipart = true
+            elseif name == "authorization" and not opts.raw_auth then
                 value = basic_auth(value)
             end
-        end
-        if digest_user ~= nil then
-            -- libcurl answers the challenge of the server
-            out.auth = { type = "digest", user = digest_user, password = digest_password }
-        else
             out.headers[#out.headers + 1] = { name = h.name, value = value }
         end
     end

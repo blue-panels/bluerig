@@ -280,8 +280,10 @@ function M.to_ui(f, req, id)
         -- else Basic of base64 already, or of a {{value}}: a header as it is, the window
         -- would make it user:password and encode it again
         elseif kind == "digest" then
-            ui.auth_type = "digest"
-            ui.auth_1, ui.auth_2 = value:match("^(%S*)%s*(.*)$")
+            local user, password = httpfile.digest_credentials(headers[ai].value)
+            if user ~= nil then
+                ui.auth_type, ui.auth_1, ui.auth_2 = "digest", user, password
+            end
         end
         if ui.auth_type ~= "none" then
             table.remove(headers, ai)
