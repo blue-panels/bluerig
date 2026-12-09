@@ -46,10 +46,13 @@
  *    busy          busy: a request sent, its response not come yet (TRUE), or come (FALSE); Send
  *                  is blocked meanwhile and a wheel turns on the frame of the request
  *    focused       -> focused: whether a window of the client has the focus
+ *    copy          text: into the clipboard
+ *    clipboard     -> text of the clipboard, empty when it is none or not UTF-8
  *    show_file     path, line: a line of a file in its window
  *
  *  Signal "event", what and the rest by what: open (dir), close, send (request), save
- *  (request), env, tree (id), new (id), delete (id), file (id).
+ *  (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command of curl
+ *  pasted in the URL).
  *
  *  F4 in a field of several lines of the request puts its text in a file of a directory of its
  *  own and opens that file in the editor: the field is read only while the file is open, and
@@ -66,6 +69,7 @@
 #include <glib/gstdio.h>  // g_mkdir ()
 
 #include "lib/global.h"
+#include "lib/event.h"
 #include "lib/skin.h"
 #include "lib/strutil.h"
 #include "lib/tty/tty.h"
@@ -535,6 +539,16 @@ rest_request_event (rest_window_t *rw, rest_event_t event, WTextArea *area, void
     case REST_EVENT_ENV:
         rest_emit (r, "env", NULL, NULL);
         break;
+    case REST_EVENT_CURL:
+    {
+        GVariantDict dict;
+
+        g_variant_dict_init (&dict, NULL);
+        g_variant_dict_insert (&dict, "what", "s", "curl");
+        g_variant_dict_insert (&dict, "text", "s", rw->pasted);
+        r->host->service_emit (r->host, REST_SERVICE, "event", g_variant_dict_end (&dict));
+        break;
+    }
     case REST_EVENT_EDIT:
     {
         const int i = rest_window_area_index (rw, area);
@@ -1053,6 +1067,34 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
         g_variant_dict_insert (
             &dict, "focused", "b",
             window != NULL && (window == (void *) r->request || window == (void *) r->tree));
+        return g_variant_dict_end (&dict);
+    }
+    if (args != NULL && strcmp (method, "copy") == 0)
+    {
+        char *text = rest_dup_string (args, "text");
+        ev_clipboard_private_text_to_file_t event_data = { text, FALSE };
+
+        if (text != NULL)
+            mc_event_raise (MCEVENT_GROUP_CORE, "clipboard_private_text_to_file", &event_data);
+        g_free (text);
+        if (!event_data.ret)
+        {
+            g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED,
+                                 "Could not write the private clipboard file");
+            return NULL;
+        }
+        mc_event_raise (MCEVENT_GROUP_CORE, "clipboard_file_to_ext_clip", NULL);
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "clipboard") == 0)
+    {
+        char *text = rest_clipboard_text ();
+        GVariantDict dict;
+
+        g_variant_dict_init (&dict, NULL);
+        g_variant_dict_insert (&dict, "text", "s",
+                               text != NULL && g_utf8_validate (text, -1, NULL) ? text : "");
+        g_free (text);
         return g_variant_dict_end (&dict);
     }
     if (strcmp (method, "get_request") == 0)

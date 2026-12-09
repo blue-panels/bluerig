@@ -31,8 +31,10 @@ local checks = require("checks")
 local importers = require("importers")
 local hooks = require("hooks")
 local ui = require("ui")
+local curl = require("curl")
 
 local http = mc.service("http")
+local rest_ui = mc.service("rest-ui")
 local viewer = mc.service("viewer")
 
 local json_ok, jsonparse = pcall(require, "jsonparse")
@@ -612,10 +614,15 @@ local function ask_value(name, line)
 end
 
 -- The arguments of start for a request of a file, asking for what is
--- missing; nil and the message to show when it cannot go
-local function prepare(file, request, dir)
+-- missing; nil and the message to show when it cannot go.  opts for a command
+-- of curl: raw_auth, and mask for the secrets as their {{names}}
+local function prepare(file, request, dir, opts)
+    opts = opts or {}
     local secrets, serr = nil, nil
     local function secret(key)
+        if opts.mask then
+            return "{{secret:" .. key .. "}}"
+        end
         if secrets == nil and serr == nil then
             secrets, serr = secrets_of(dir)
         end
@@ -638,12 +645,23 @@ local function prepare(file, request, dir)
         end
         vars = envs[environment]
     end
+    local typed = values
+    local env = os.getenv
+    if opts.mask then
+        local shown_vars = {}
+        for name, v in pairs(vars) do
+            shown_vars[name] = v.secret and { value = "{{" .. name .. "}}" } or v
+        end
+        vars = shown_vars
+        typed = setmetatable({}, { __index = function(_, name) return "{{" .. name .. "}}" end })
+        env = function(name) return "{{env:" .. name .. "}}" end
+    end
 
     local spec, display, rerr
     for _ = 1, MAX_ASKED do
         spec, display = httpfile.resolve(file, request, {
-            session = values, given = given, vars = vars, env = os.getenv, secret = secret,
-            read_file = file_reader(dir),
+            session = typed, given = given, vars = vars, env = env, secret = secret,
+            read_file = file_reader(dir), raw_auth = opts.raw_auth,
         })
         if spec ~= nil then
             return spec, display
@@ -1525,6 +1543,182 @@ mc.macro {
             http:call("clear_cookies", { session = session })
         end
         mc.ui.status(TITLE .. ": the values typed and the cookies are forgotten")
+        return mc.CONSUME
+    end,
+}
+
+------------------------------------------------------------------------
+-- Commands of curl
+
+-- A request as a command of curl in the clipboard
+local function copy_curl(file, request, dir)
+    request = graphql_request(request)
+    -- a body that is a file is named in the command, not read into it
+    local body_file = nil
+    if request.parts ~= nil and #request.parts == 1 then
+        local copy = {}
+        for k, v in pairs(request) do
+            copy[k] = v
+        end
+        -- its path is expanded as a body is
+        copy.parts, copy.body = nil, request.parts[1].file
+        request, body_file = copy, true
+    end
+    local function command(mask)
+        local spec, err = prepare(file, request, dir, { raw_auth = true, mask = mask })
+        if spec == nil then
+            return nil, err
+        end
+        local path = nil
+        if body_file then
+            path = spec.body:gsub("^%./", "")
+            path = path:sub(1, 1) == "/" and path or (dir .. "/" .. path)
+            spec.body = nil
+        end
+        if mask then
+            local api_key = (request.directives and request.directives["api-key"] or ""):lower()
+            for _, h in ipairs(spec.headers) do
+                local name = h.name:lower()
+                if (name == "authorization" or name == "cookie" or name == api_key)
+                    and h.value ~= "" and not h.value:find("{{", 1, true) then
+                    local basic = name == "authorization" and h.value:match("^([Bb][Aa][Ss][Ii][Cc]%s+[^:]+:)")
+                    local bearer = name == "authorization" and h.value:match("^([Bb][Ee][Aa][Rr][Ee][Rr]%s+)")
+                    if basic or bearer then
+                        h.value = (basic or bearer) .. "{{" .. ui.secret_name(spec.url, basic and "basic" or "bearer") .. "}}"
+                    else
+                        h.value = "{{" .. h.name:upper():gsub("[^%w]+", "_") .. "}}"
+                    end
+                end
+            end
+            if spec.auth ~= nil and not spec.auth.password:find("{{", 1, true) then
+                spec.auth.password = "{{" .. ui.secret_name(spec.url, "digest") .. "}}"
+            end
+        end
+        return curl.format(spec, path)
+    end
+
+    local text, err = command(false)
+    local masked
+    if text ~= nil then
+        masked, err = command(true)
+        if masked == nil then
+            mc.ui.message(TITLE, err)
+            return
+        end
+    end
+    if text ~= nil and masked ~= text then
+        local r = mc.ui.dialog {
+            title = "Copy as cURL",
+            controls = {
+                { type = "label", text = "The command has secrets in it, or values you typed." },
+                { type = "label", text = "Copy them too, or their {{names}} in their place?" },
+                { type = "hbox", expand_x = true, controls = {
+                    { type = "spacer", expand_x = true },
+                    { id = "values", type = "button", label = "&Values" },
+                    { id = "names", type = "button", label = "&Names", default = true },
+                    { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+                } },
+            },
+        }
+        if r == nil or (r.button ~= "values" and r.button ~= "names") then
+            return
+        end
+        text = r.button == "values" and text or masked
+    end
+    if text == nil then
+        if err ~= nil then
+            mc.ui.message(TITLE, err)
+        end
+        return
+    end
+    local ok, cerr = rest_ui:call("copy", { text = text })
+    if ok == nil then
+        mc.ui.message(TITLE, tostring(cerr))
+        return
+    end
+    mc.ui.status(TITLE .. ": the command of curl is in the clipboard")
+end
+
+-- A command of curl in the clipboard as a request at the end of a .http file
+local function paste_curl_into(editor, text)
+    local request, lost = curl.parse(text)
+    if request == nil then
+        mc.ui.message(TITLE, "The command of curl: " .. lost)
+        return
+    end
+    local old = editor:text()
+    if old == nil then
+        return
+    end
+    local sep = (old == "" or old:match("\n\r?\n$")) and "" or (old:match("\n$") and "\n" or "\n\n")
+    local location = request.url:gsub("^%a[%w+.-]*://", ""):gsub("^[^/@?#]*@", ""):gsub("[?#].*$", "")
+    local name = request.method .. " " .. location
+    local added = sep .. "### " .. name .. "\n" .. ui.curl_block(request)
+    if old:find("\r\n", 1, true) then
+        added = added:gsub("\r?\n", "\r\n")
+    end
+    local ok, err = editor:replace({ from = #old, to = #old }, added)
+    if ok == nil then
+        mc.ui.message(TITLE, tostring(err))
+        return
+    end
+    if #lost > 0 then
+        mc.ui.message(TITLE, "Not carried over from the command of curl:\n" .. table.concat(lost, "\n"))
+    else
+        mc.ui.status(TITLE .. ": the request is at the end of the file")
+    end
+end
+
+mc.macro {
+    id = "copy-curl",
+    area = "editor",
+    description = "Copy the HTTP request to the clipboard as a command of curl",
+    menu = { path = "HTTP", label = "Copy as cURL", position = 912 },
+    action = function(ev)
+        local editor = http_editor(ev)
+        if editor ~= nil and not ui.focused() then
+            local file = read_file_of(editor)
+            if file == nil then
+                return mc.CONSUME
+            end
+            local request, err = httpfile.at(file, (editor:cursor()))
+            if request == nil then
+                mc.ui.status(TITLE .. ": " .. err)
+            else
+                copy_curl(file, request, dir_of(editor:path()))
+            end
+            return mc.CONSUME
+        end
+        if not ui.is_open() then
+            mc.ui.message(TITLE, "Not a .http file")
+            return mc.CONSUME
+        end
+        local file, request, path = ui.request_now()
+        if file ~= nil then
+            copy_curl(file, request, dir_of(path))
+        end
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "paste-curl",
+    area = "editor",
+    description = "Make an HTTP request of the command of curl in the clipboard",
+    menu = { path = "HTTP", label = "Paste cURL", position = 913 },
+    action = function(ev)
+        local r = rest_ui:call("clipboard", {})
+        local text = r ~= nil and r.text or ""
+        if not curl.is_curl(text) then
+            mc.ui.message(TITLE, "No command of curl in the clipboard")
+            return mc.CONSUME
+        end
+        local editor = http_editor(ev)
+        if editor ~= nil and not ui.focused() then
+            paste_curl_into(editor, text)
+        elseif not ui.paste_curl(text) then
+            mc.ui.message(TITLE, "Not a .http file")
+        end
         return mc.CONSUME
     end,
 }

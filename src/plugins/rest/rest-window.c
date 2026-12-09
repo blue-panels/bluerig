@@ -54,6 +54,7 @@
 #include <string.h>
 
 #include "lib/global.h"
+#include "lib/event.h"
 #include "lib/skin.h"
 #include "lib/strutil.h"
 #include "lib/tty/tty.h"
@@ -465,6 +466,31 @@ rest_window_choose_file (rest_window_t *rw)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* A command of curl pasted in the URL is the owner's, its lines as they are: the field would make
+   one line of them.
+   @return FALSE when the text is none */
+static gboolean
+rest_window_paste_curl (rest_window_t *rw, const char *text)
+{
+    const char *p = text;
+
+    if (rw->event == NULL || rest_window_focused (rw) != WIDGET (rw->url))
+        return FALSE;
+    while (g_ascii_isspace (*p))
+        p++;
+    if (*p == '$')
+        for (p++; g_ascii_isspace (*p); p++)
+            ;
+    if (strncmp (p, "curl", 4) != 0 || !g_ascii_isspace (p[4]) || !g_utf8_validate (text, -1, NULL))
+        return FALSE;
+    rw->pasted = g_strdup (text);
+    rest_window_tell (rw, REST_EVENT_CURL, NULL);
+    g_clear_pointer (&rw->pasted, g_free);
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The commands of the button bar */
 static gboolean
 rest_window_command (rest_window_t *rw, long command)
@@ -766,6 +792,16 @@ rest_window_key (rest_window_t *rw, int key)
             return MSG_HANDLED;
         }
     }
+    if (focused == WIDGET (rw->url)
+        && keybind_lookup_keymap_command (WIDGET (rw->url)->keymap, key) == CK_Paste)
+    {
+        char *text = rest_clipboard_text ();
+        const gboolean taken = text != NULL && rest_window_paste_curl (rw, text);
+
+        g_free (text);
+        if (taken)
+            return MSG_HANDLED;
+    }
     // the F keys of the bar are the window's, a field takes none of them
     if (key == KEY_F (4) && rest_window_area_index (rw, (const WTextArea *) focused) >= 0)
         return rest_window_command (rw, REST_CMD_EDIT) ? MSG_HANDLED : MSG_NOT_HANDLED;
@@ -841,6 +877,11 @@ rest_window_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, voi
             rest_window_show_script (rw, (rest_script_t) script);
             return MSG_HANDLED;
         }
+        return group_default_callback (w, sender, msg, parm, data);
+
+    case MSG_PASTE:
+        if (rest_window_paste_curl (rw, ((const GString *) data)->str))
+            return MSG_HANDLED;
         return group_default_callback (w, sender, msg, parm, data);
 
     case MSG_KEY:
@@ -1118,6 +1159,19 @@ rest_dict_take_area (GVariantDict *dict, const char *key, const WTextArea *area)
 
 /* --------------------------------------------------------------------------------------------- */
 /*** public functions ****************************************************************************/
+/* --------------------------------------------------------------------------------------------- */
+
+char *
+rest_clipboard_text (void)
+{
+    char *text = NULL;
+    ev_clipboard_text_from_file_t event_data = { &text, FALSE, 0 };
+
+    mc_event_raise (MCEVENT_GROUP_CORE, "clipboard_file_from_ext_clip", NULL);
+    mc_event_raise (MCEVENT_GROUP_CORE, "clipboard_text_from_file", &event_data);
+    return event_data.ret ? text : NULL;
+}
+
 /* --------------------------------------------------------------------------------------------- */
 
 /* A page: a group of the widgets of a tab, on the background of the window */

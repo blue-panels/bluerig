@@ -22,6 +22,8 @@
 
 #define TEST_SUITE_NAME "/screen/rest"
 
+#include <glib/gstdio.h>
+
 #include "tests/mctest.h"
 
 #include "tests/screen/editor.h"
@@ -31,6 +33,7 @@
 #include "src/plugins/rest/rest-window.h"
 #include "src/plugins/rest/rest-pairs.h"
 
+#include "lib/event.h"
 #include "lib/plugin-service.h"
 
 /* --------------------------------------------------------------------------------------------- */
@@ -458,6 +461,98 @@ START_TEST (test_edit_area)
 }
 END_TEST
 
+static void
+on_curl_paste (rest_window_t *rw, rest_event_t event, WTextArea *area, void *data)
+{
+    int *pastes = data;
+
+    (void) area;
+    if (event == REST_EVENT_CURL)
+    {
+        ck_assert_str_eq (rw->pasted, "curl https://example.test");
+        (*pastes)++;
+    }
+}
+
+static gboolean
+curl_clipboard (const gchar *group, const gchar *name, gpointer init_data, gpointer data)
+{
+    ev_clipboard_text_from_file_t *event = data;
+    const char *text = init_data;
+
+    (void) group;
+    (void) name;
+    *event->text = g_strdup (text);
+    event->len = strlen (text);
+    event->ret = TRUE;
+    return FALSE;
+}
+
+START_TEST (test_paste_curl)
+{
+    rest_window_t *rw = request ();
+    char command[] = "curl https://example.test";
+    GString *paste = g_string_new (command);
+    void *old_data = rw->data;
+    int pastes = 0;
+
+    rw->event = on_curl_paste;
+    rw->data = &pastes;
+    widget_select (WIDGET (rw->url));
+    ck_assert_int_eq (send_message (WIDGET (rw), NULL, MSG_PASTE, 0, paste), MSG_HANDLED);
+    ck_assert_int_eq (pastes, 1);
+
+    ck_assert (mc_event_add (MCEVENT_GROUP_CORE, "clipboard_text_from_file", curl_clipboard,
+                             command, NULL));
+    key (KEY_M_SHIFT | KEY_IC);
+    ck_assert_int_eq (pastes, 2);
+    mc_event_del (MCEVENT_GROUP_CORE, "clipboard_text_from_file", curl_clipboard, command);
+
+    g_string_assign (paste, "https://example.test");
+    ck_assert_int_eq (send_message (WIDGET (rw), NULL, MSG_PASTE, 0, paste), MSG_HANDLED);
+    ck_assert_str_eq (rw->url->buffer->str, "https://example.test");
+    ck_assert_int_eq (pastes, 2);
+    g_string_free (paste, TRUE);
+    rw->event = NULL;
+    rw->data = old_data;
+}
+END_TEST
+
+START_TEST (test_private_curl_clipboard)
+{
+    const char *command = "curl -u user:example-password https://example.test";
+    char *path = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    char *dir = g_path_get_dirname (path);
+    char *actual = NULL;
+    GStatBuf info;
+    FILE *old;
+    GVariantDict args;
+    GVariant *answer;
+
+    ck_assert_int_eq (g_mkdir_with_parents (dir, 0700), 0);
+    ck_assert (g_file_set_contents (path, "old", -1, NULL));
+    ck_assert_int_eq (g_chmod (path, 0644), 0);
+    old = fopen (path, "rb");
+    ck_assert_ptr_nonnull (old);
+
+    g_variant_dict_init (&args, NULL);
+    g_variant_dict_insert (&args, "text", "s", command);
+    answer = mc_service_call ("rest-ui", "copy", g_variant_dict_end (&args), NULL);
+    ck_assert_ptr_nonnull (answer);
+    g_variant_unref (answer);
+
+    ck_assert_int_eq (g_stat (path, &info), 0);
+    ck_assert_int_eq (info.st_mode & 0777, 0600);
+    ck_assert (g_file_get_contents (path, &actual, NULL, NULL));
+    ck_assert_str_eq (actual, command);
+    ck_assert_int_eq (fgetc (old), 'o');
+    ck_assert_int_eq (fclose (old), 0);
+    g_free (actual);
+    g_free (dir);
+    g_free (path);
+}
+END_TEST
+
 /* --------------------------------------------------------------------------------------------- */
 
 /* A request set in the window comes back from it as it was */
@@ -774,6 +869,8 @@ main (void)
     tcase_add_test (tc_core, test_body);
     tcase_add_test (tc_core, test_scripts_settings);
     tcase_add_test (tc_core, test_edit_area);
+    tcase_add_test (tc_core, test_paste_curl);
+    tcase_add_test (tc_core, test_private_curl_clipboard);
     tcase_add_test (tc_core, test_request);
     tcase_add_test (tc_core, test_service);
     tcase_add_test (tc_core, test_edit_in_editor);

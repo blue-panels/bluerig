@@ -63,7 +63,8 @@ typedef enum
     REST_EVENT_SEND = 0,  // Send, F5
     REST_EVENT_SAVE,      // F2: the request into its file
     REST_EVENT_ENV,       // F6: the environment
-    REST_EVENT_EDIT       // F4 in a field of several lines: its text in the editor
+    REST_EVENT_EDIT,      // F4 in a field of several lines: its text in the editor
+    REST_EVENT_CURL       // a command of curl pasted in the URL: rw->pasted
 } rest_event_t;
 
 /* The fields of several lines of a request, those F4 gives to the editor */
@@ -144,6 +145,8 @@ struct rest_window_t
     gint64 busy_since;  // g_get_monotonic_time () when it was sent
     int spin;           // the step of the wheel
 
+    char *pasted;  // the command of curl, while REST_EVENT_CURL is told
+
     // what the user asks of it; @area the field of REST_EVENT_EDIT
     void (*event) (rest_window_t *rw, rest_event_t event, WTextArea *area, void *data);
     // told when the window is destroyed: its owner forgets it
@@ -157,6 +160,9 @@ struct rest_window_t
 
 /* The callback of a page: its background, then what a group does */
 cb_ret_t rest_page_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data);
+
+/* The clipboard as it is, its lines and all; NULL for none */
+char *rest_clipboard_text (void);
 
 rest_window_t *rest_window_new (const WRect *r);
 void rest_window_show_page (rest_window_t *rw, rest_page_id_t page);

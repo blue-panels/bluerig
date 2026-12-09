@@ -325,6 +325,11 @@ local function basic_auth(value)
     return "Basic " .. M.base64(rest)
 end
 
+-- The lines of a body of multipart end in CR LF, however the file has them
+local function crlf(text)
+    return (text:gsub("\r?\n", "\r\n"))
+end
+
 -- The request ready for the service, and what may be shown of it.
 --
 -- The values of {{name}}: those given on by the requests before, opts.given,
@@ -333,7 +338,8 @@ end
 -- the user gave; {{env:NAME}} of the process by
 -- opts.env (a function), {{secret:NAME}} by opts.secret (a function giving
 -- the value, or nil and why not).  opts.read_file (path, line) gives the
--- bytes of a "< path" line, or nil and why not.
+-- bytes of a "< path" line, or nil and why not.  opts.raw_auth leaves
+-- "Basic user:password" as it is, for a command of curl.
 --
 -- Returns the arguments of start, and { url } as the user may see it: the
 -- secrets in it as their {{names}}.  nil and { line, message, missing } when
@@ -407,17 +413,23 @@ function M.resolve(file, request, opts)
     if timeout ~= nil and timeout > 0 then
         out.timeout_ms = math.floor(timeout * 1000)
     end
+    local multipart = false
     for _, h in ipairs(request.headers) do
         local value
         value, err = M.expand(h.value, lookup)
         if value == nil then
             return failed(h.line, err)
         end
+        if h.name:lower() == "content-type" and value:lower():match("^multipart/") then
+            multipart = true
+        end
         local digest_user, digest_password
         if h.name:lower() == "authorization" then
             -- "Digest user password", two words; a header of Digest itself stays as it is
             digest_user, digest_password = value:match("^[Dd][Ii][Gg][Ee][Ss][Tt]%s+([^%s=,]+)%s+([^%s=,]+)%s*$")
-            value = basic_auth(value)
+            if not opts.raw_auth then
+                value = basic_auth(value)
+            end
         end
         if digest_user ~= nil then
             -- libcurl answers the challenge of the server
@@ -449,6 +461,7 @@ function M.resolve(file, request, opts)
                 if piece == nil then
                     return failed(request.body_line, err)
                 end
+                piece = multipart and crlf(piece) or piece
             end
             body[#body + 1] = piece
         end
@@ -458,6 +471,7 @@ function M.resolve(file, request, opts)
         if out.body == nil then
             return failed(request.body_line, err)
         end
+        out.body = multipart and crlf(out.body) or out.body
     end
     return out, display
 end
@@ -630,8 +644,11 @@ end
 
 -- A new request at the end of text: its text, and the line of its request line
 function M.append(text, name, method, url)
-    local sep = (text == "" or text:match("\n\n$")) and "" or (text:match("\n$") and "\n" or "\n\n")
+    local sep = (text == "" or text:match("\n\r?\n$")) and "" or (text:match("\n$") and "\n" or "\n\n")
     local added = sep .. "### " .. name .. "\n" .. method .. " " .. url .. "\n"
+    if text:find("\r\n", 1, true) then
+        added = crlf(added)
+    end
     local before = #split_lines(text .. sep)
     return text .. added, before + 2
 end

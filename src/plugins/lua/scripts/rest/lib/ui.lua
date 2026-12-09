@@ -23,6 +23,7 @@
 --                      the version on the request line
 
 local httpfile = require("httpfile")
+local curl = require("curl")
 
 local M = {}
 
@@ -80,9 +81,9 @@ end
 -- The files
 
 local function read(path)
-    local f = io.open(path, "rb")
+    local f, err, code = io.open(path, "rb")
     if f == nil then
-        return nil
+        return nil, err, code
     end
     local text = f:read("a")
     f:close()
@@ -175,6 +176,19 @@ local function select_id(id)
         return true
     end
     return false
+end
+
+local function select_line(path, line)
+    for fi, f in ipairs(st.files) do
+        if f.path == path then
+            for ri, req in ipairs(f.parsed.requests) do
+                if req.line == line then
+                    st.sel = { file = fi, req = ri }
+                    return
+                end
+            end
+        end
+    end
 end
 
 ------------------------------------------------------------------------
@@ -303,8 +317,9 @@ function M.to_ui(f, req, id)
             ui.body_mode, ui.body = "raw", body
             ui.body_type = raw_type(ctype, body)
         end
-        -- the type is the button's, but for a file
-        if ci ~= nil and ui.body_mode ~= "file" then
+        -- the type is the button's, but for a file, and one the button does not have
+        if ci ~= nil and ui.body_mode ~= "file"
+            and (ui.body_mode ~= "raw" or ctype:lower() == ui.body_type) then
             table.remove(headers, ci)
         end
     end
@@ -619,18 +634,28 @@ end
 
 -- The request of the window, in the text of its file: the new text, the
 -- request read from it, the file read from it
-local function apply(ui)
-    local f, req = current()
-    if f == nil then
-        return nil
+local function apply(ui, f)
+    local text, index, base = f.text
+    if st.draft ~= nil then
+        text = httpfile.append(text, st.draft.name, "GET", "https://")
+        local seeded, err = httpfile.parse(text)
+        if seeded == nil then
+            mc.ui.message("REST", string.format("Line %d: %s", err.line, err.message))
+            return nil
+        end
+        index = #seeded.requests
+        base = seeded.requests[index]
+    else
+        index = st.sel.req
+        base = f.parsed.requests[index]
     end
-    local new = httpfile.write(f.text, M.from_ui(ui, req))
+    local new = httpfile.write(text, M.from_ui(ui, base))
     local parsed, err = httpfile.parse(new)
     if parsed == nil then
         mc.ui.message("REST", string.format("Line %d: %s", err.line, err.message))
         return nil
     end
-    return new, parsed.requests[st.sel.req], parsed
+    return new, parsed.requests[index], parsed
 end
 
 -- The files read again before one is written: the editor may have saved
@@ -649,6 +674,14 @@ end
 -- The request of the window chosen again in the files as they are now, to
 -- be written into them: its file and false when it is gone or none
 local function fresh_current()
+    if st.draft ~= nil then
+        local text, _, code = read(st.draft.path)
+        if text == nil and not (st.draft.create and code == 2) then -- ENOENT
+            mc.ui.message("REST", "The collection file could not be read")
+            return nil
+        end
+        return { path = st.draft.path, name = st.draft.file, text = text or "" }
+    end
     if st.sel == nil then
         mc.ui.message("REST", "No request: choose one in Collections, or F3 there for a new one")
         return nil
@@ -705,9 +738,13 @@ local function save(ui)
     if f == nil or not keep_secrets(ui, f) then
         return
     end
-    local new = apply(ui)
+    local new, req = apply(ui, f)
     if new ~= nil and write_file(f.path, new) then
         load_files()
+        if st.draft ~= nil then
+            st.draft = nil
+            select_line(f.path, req.line)
+        end
         show_tree()
         show_request()
         mc.ui.status("REST: saved in " .. f.name)
@@ -720,7 +757,7 @@ local function send(ui)
     if f == nil then
         return
     end
-    local new, req, parsed = apply(ui)
+    local new, req, parsed = apply(ui, f)
     if new == nil then
         return
     end
@@ -758,14 +795,48 @@ local function new_request(id)
         return
     end
     load_files()
-    for i, f in ipairs(st.files) do
-        if f.path == target.path then
-            for ri, r in ipairs(f.parsed.requests) do
-                if r.line == line then
-                    st.sel = { file = i, req = ri }
-                end
-            end
+    select_line(target.path, line)
+end
+
+-- A command of curl pasted: its request in the window in place of the one
+-- there, to be saved or not; the name, the scripts and the checks stay
+local function paste_curl(text)
+    local req, lost = curl.parse(text)
+    if req == nil then
+        mc.ui.message("REST", "The command of curl: " .. lost)
+        return
+    end
+    local f, base = current()
+    local target = f or st.draft or st.files[1]
+    local block = { path = target and target.path or st.dir .. "/requests.http",
+                    text = M.curl_block(req) }
+    local parsed, err = httpfile.parse(block.text)
+    if parsed == nil or parsed.requests[1] == nil then
+        mc.ui.message("REST", "The command of curl: " .. (err and err.message or "no request"))
+        return
+    end
+    local old = (base ~= nil or st.draft ~= nil) and rest:call("get_request", {}) or {}
+    if base == nil and st.draft == nil then
+        local name = ask("New request", "Its name, Folder / Name for a folder:", "New request")
+        if name == nil or name == "" then
+            return
         end
+        st.draft = { name = name, path = block.path, file = target and target.name or "requests.http",
+                     create = target == nil }
+    end
+    local id = st.sel and (st.sel.file .. ":" .. st.sel.req) or ""
+    local ui = M.to_ui(block, parsed.requests[1], id)
+    ui.title = (st.draft and st.draft.name) or (base and base.name) or old.title or ui.title
+    -- the body as the command has it: one with "###" or "??" lines would not read back
+    if ui.body_mode == "raw" then
+        ui.body = req.body
+    end
+    ui.pre, ui.post, ui.checks = str(old.pre), str(old.post), str(old.checks)
+    rest:call("set_request", ui)
+    if #lost > 0 then
+        mc.ui.message("REST", "Not carried over from the command of curl:\n" .. table.concat(lost, "\n"))
+    else
+        mc.ui.status("REST: the request of the command of curl, F2 saves it")
     end
 end
 
@@ -788,12 +859,13 @@ local function on_event(args)
     if args.what == "close" then
         close_response()
         st.dir = nil
+        st.draft = nil
         return
     end
     if args.what == "open" then
         st.dir = args.dir or st.dir or (os.getenv("PWD") or ".")
         load_files()
-        st.sel = nil
+        st.sel, st.draft = nil, nil
         if st.files[1] ~= nil and #st.files[1].parsed.requests > 0 then
             st.sel = { file = 1, req = 1 }
         end
@@ -816,6 +888,7 @@ local function on_event(args)
             show_tree()
         end
         if select_id(id) then
+            st.draft = nil
             show_request()
         end
     elseif what == "send" then
@@ -826,6 +899,8 @@ local function on_event(args)
         end
     elseif what == "save" then
         save(args.request or {})
+    elseif what == "curl" then
+        paste_curl(args.text or "")
     elseif what == "env" then
         st.api.choose_environment(st.dir)
         show_tree()
@@ -837,12 +912,14 @@ local function on_event(args)
             rest:call("show_file", { path = f.path, line = r and r.line or 1 })
         end
     elseif what == "new" then
+        st.draft = nil
         new_request(args.id)
         show_tree()
         show_request()
         -- the new request in front, to be filled
         rest:call("open", {})
     elseif what == "delete" then
+        st.draft = nil
         delete_request(args.id)
         show_tree()
         show_request()
@@ -895,6 +972,7 @@ function M.select_at(path, line)
             for ri, req in ipairs(f.parsed.requests) do
                 if req == r then
                     st.sel = { file = fi, req = ri }
+                    st.draft = nil
                     show_request()
                     return true
                 end
@@ -903,6 +981,58 @@ function M.select_at(path, line)
         end
     end
     return false
+end
+
+-- The text of a block of a .http file for a request of curl: what in its
+-- body would read as the start of another request is moved by a space
+function M.curl_block(req)
+    local out = {}
+    if req.directives["no-redirect"] ~= nil then
+        out[#out + 1] = "# @no-redirect\n"
+    end
+    if req.directives.timeout ~= nil then
+        out[#out + 1] = "# @timeout " .. req.directives.timeout .. "\n"
+    end
+    local copy = {}
+    for k, v in pairs(req) do
+        copy[k] = v
+    end
+    if copy.body ~= nil then
+        copy.body = (("\n" .. copy.body):gsub("\n###", "\n ###"):sub(2))
+    end
+    out[#out + 1] = httpfile.format(copy)
+    return table.concat(out)
+end
+
+-- Whether the windows of the client are open
+function M.is_open()
+    return st ~= nil and st.dir ~= nil
+end
+
+-- A command of curl of the clipboard into the window of the request
+function M.paste_curl(text)
+    if st == nil or st.dir == nil then
+        return false
+    end
+    paste_curl(text)
+    return true
+end
+
+-- The request as the window has it, saved or not: the file, the request,
+-- the path; nil when there is none
+function M.request_now()
+    if st == nil or st.dir == nil then
+        return nil
+    end
+    local f = fresh_current()
+    if f == nil then
+        return nil
+    end
+    local new, req, parsed = apply(rest:call("get_request", {}) or {}, f)
+    if new == nil then
+        return nil
+    end
+    return parsed, req, f.path
 end
 
 -- Whether a window of the client has the focus: its keys are its own

@@ -136,7 +136,7 @@ out = assert(hf.resolve(f, r1, {
     read_file = function(path, line) asked = path .. ":" .. line; return "\0\1bin" end,
 }))
 assert(asked == "./a.bin:10", asked)
-assert(out.body == "--B\nContent-Disposition: form-data; name=f\n\n\0\1bin\n--B--", out.body)
+assert(out.body == "--B\r\nContent-Disposition: form-data; name=f\r\n\r\n\0\1bin\r\n--B--", out.body)
 assert(out.cookies == false and out.redirect.follow == false)
 -- a file that cannot be read: nothing goes
 out, err = hf.resolve(f, r1, { session = { name = "a" }, read_file = function() return nil, "no" end })
@@ -511,3 +511,60 @@ do
     assert(ui.secret_name("{{base}}/user", "basic") == "API_PASSWORD")
     assert(ui.secret_name("http://127.0.0.1:8080/", "apikey") == "API_KEY")
 end
+
+-- Commands copied from browsers, and options joined as curl accepts them.
+local curl = require("curl")
+local req, lost = curl.parse([=[curl 'https://example.test/api' \
+  -H 'accept: application/json' \
+  -H "x-note: a\"b" \
+  --data-raw $'one\ntwo\x21' --compressed]=])
+assert(req and #lost == 0)
+assert(req.method == "POST" and req.body == "one\ntwo!")
+assert(req.headers[2].value == 'a"b')
+
+req, lost = curl.parse([=[curl -sSL \ -XPOST https://example.test -d a=1 -d b=2]=])
+assert(req and #lost == 0 and req.method == "POST" and req.body == "a=1&b=2")
+
+req, lost = curl.parse("curl --compressed -H 'User-Agent: Firefox' -H 'Accept: */*' https://example.test")
+assert(req and #lost == 0 and req.method == "GET" and req.headers[1].value == "Firefox")
+
+req = assert(curl.parse("curl -G 'https://example.test?a=1' --data-urlencode 'b=x y'"))
+assert(req.url == "https://example.test?a=1&b=x%20y" and req.method == "GET")
+
+req = assert(curl.parse("curl https://example.test -F 'doc=@./test.bin;type=application/octet-stream'"))
+assert(req.body:find("< ./test.bin", 1, true))
+assert(req.body:find('filename="test.bin"', 1, true))
+
+req = assert(curl.parse([=[curl -u 'user:pass' --json '{"a":1}' https://example.test]=]))
+assert(req.headers[1].value == "Basic user:pass")
+assert(req.headers[2].value == "application/json" and req.body == '{"a":1}')
+
+assert(assert(curl.parse("curl -I https://example.test")).method == "HEAD")
+req = assert(curl.parse("curl -T sample.bin https://example.test"))
+assert(req.method == "PUT" and req.body == "< sample.bin")
+
+req, lost = curl.parse("curl -b cookies.txt https://example.test")
+assert(req and #lost == 1 and lost[1] == "-b cookies.txt")
+assert(curl.parse("curl 'https://example.test") == nil)
+assert(curl.parse("curl --unknown value https://example.test") == nil)
+
+local command = assert(curl.format({
+    method = "PATCH", url = "https://example.test?a=1&b=2",
+    headers = { { name = "Content-Type", value = "text/plain" } },
+    body = "it's a body\nwith another line",
+}))
+req, lost = curl.parse(command)
+assert(req and #lost == 0 and req.method == "PATCH")
+assert(req.url == "https://example.test?a=1&b=2" and req.body == "it's a body\nwith another line")
+assert(req.headers[1].value == "text/plain")
+assert(req.directives["no-redirect"] == nil)
+
+req = assert(curl.parse(assert(curl.format({
+    method = "POST", url = "https://example.test", headers = {},
+    body = "plain", redirect = { follow = false },
+}))))
+assert(req.directives["no-redirect"] == "" and #req.headers == 0 and req.body == "plain")
+
+local appended, line = hf.append("GET /first\r\n", "Second", "GET", "/second")
+assert(appended == "GET /first\r\n\r\n### Second\r\nGET /second\r\n")
+assert(parse(appended).requests[2].line == line)
