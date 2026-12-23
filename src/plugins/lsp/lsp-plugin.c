@@ -222,6 +222,10 @@ struct lsp_plugin_t
     const char *project;  // the directory of -D
     GPtrArray *servers;   // lsp_server_t
     GPtrArray *windows;   // lsp_window_t
+    // the problem said after the text of the line of the cursor: where it is, and what
+    char *said_path;
+    long said_line;  // from 1
+    char *said_text;
     guint64 next_window_id;
     long commands[LSP_CMD_COUNT];
     int marks[LSP_MARK_COUNT];
@@ -1029,6 +1033,74 @@ lsp_on_state (void *owner, lsp_client_t *client)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The problem of the line of the cursor said after its text, by the note of a line; the one said
+   before goes.  @edit NULL or with no problem there: none is said */
+static void
+lsp_say_problem (lsp_plugin_t *plugin, WEdit *edit)
+{
+    const lsp_window_t *w = edit != NULL ? lsp_window_of (plugin, edit) : NULL;
+    const long line = edit != NULL ? edit->buffer.curs_line : 0;
+    JsonArray *diagnostics = NULL;
+    JsonObject *worst = NULL;
+    char *text = NULL;
+    guint i, more = 0;
+
+    if (plugin->host->set_line_note == NULL)
+        return;
+    if (w != NULL && w->server != NULL && w->path != NULL)
+        diagnostics = g_hash_table_lookup (w->server->diagnostics, w->uri);
+    for (i = 0; diagnostics != NULL && i < json_array_get_length (diagnostics); i++)
+    {
+        JsonNode *node = json_array_get_element (diagnostics, i);
+        JsonObject *d;
+        gint64 l, c;
+
+        if (!JSON_NODE_HOLDS_OBJECT (node))
+            continue;
+        d = json_node_get_object (node);
+        if (!lsp_range_start (lsp_member_object (d, "range"), &l, &c) || l != (gint64) line
+            || lsp_member_string (d, "message") == NULL)
+            continue;
+        if (worst != NULL)
+            more++;
+        // the marks are from the worst to the least
+        if (worst == NULL || lsp_mark_of (d) < lsp_mark_of (worst))
+            worst = d;
+    }
+    if (worst != NULL)
+    {
+        static const char marks[] = "EWi";
+        // a message of more lines: its first
+        char *shown = lsp_shown (lsp_member_string (worst, "message"), 500);
+
+        shown[strcspn (shown, "\n")] = '\0';
+        text = more != 0 ? g_strdup_printf ("%c: %s (+%u)", marks[lsp_mark_of (worst)], shown, more)
+                         : g_strdup_printf ("%c: %s", marks[lsp_mark_of (worst)], shown);
+        g_free (shown);
+    }
+
+    if (plugin->said_text != NULL
+        && (text == NULL || plugin->said_line != line + 1
+            || strcmp (plugin->said_path, w->path) != 0))
+        plugin->host->set_line_note (plugin->host, plugin->said_path, plugin->said_line, NULL);
+    else if (g_strcmp0 (plugin->said_text, text) == 0)
+    {
+        g_free (text);
+        return;
+    }
+    g_free (plugin->said_text);
+    g_clear_pointer (&plugin->said_path, g_free);
+    plugin->said_text = text;
+    plugin->said_line = line + 1;
+    if (text != NULL)
+    {
+        plugin->said_path = g_strdup (w->path);
+        plugin->host->set_line_note (plugin->host, w->path, line + 1, text);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 lsp_on_diagnostics (void *owner, lsp_client_t *client, const char *uri, JsonArray *diagnostics)
 {
@@ -1040,6 +1112,12 @@ lsp_on_diagnostics (void *owner, lsp_client_t *client, const char *uri, JsonArra
     else
         g_hash_table_insert (server->diagnostics, g_strdup (uri), json_array_ref (diagnostics));
     lsp_marks_refresh (server->plugin, server, uri);
+    {
+        void *front = server->plugin->host->window_current (server->plugin->host);
+
+        if (front != NULL && edit_widget_is_editor (CONST_WIDGET (front)))
+            lsp_say_problem (server->plugin, EDIT (front));
+    }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -4285,6 +4363,8 @@ lsp_handle_event (void *data, void *edit, int event_id, void *payload)
             lsp_note_hide (plugin->note);
         lsp_preview_free (plugin, plugin->preview);
         plugin->preview = NULL;
+        if (event_id == MC_EP_EVENT_CURSOR_MOVED)
+            lsp_say_problem (plugin, EDIT (edit));
         // the help of a call follows the lines of the call, in its window
         if (event_id == MC_EP_EVENT_FOCUS_OUT)
             lsp_signature_end (plugin);
@@ -4432,6 +4512,8 @@ lsp_close (void *data)
         plugin->host->service_unregister (plugin->host, "lsp");
     lsp_config_free (plugin->config);
     g_free (plugin->config_errors);
+    g_free (plugin->said_path);
+    g_free (plugin->said_text);
     g_free (plugin);
     lsp_plugin = NULL;
 }

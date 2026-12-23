@@ -83,9 +83,10 @@ through them.
 **Problems**
 
 The lines with problems are marked at the left: *E* an error, *W* a warning,
-*i* a note. Problems... in the LSP menu opens the list of the messages of
-all servers. When the current file has messages, the first of them is
-selected. Enter goes to the selected message.
+*i* a note. With the cursor on such a line the message is seen after its text.
+Problems... in the LSP menu opens the list of the messages of all servers. When
+the current file has messages, the first of them is selected. Enter goes to the
+selected message.
 
 **LSP menu**
 
