@@ -2805,7 +2805,10 @@ Los lugares donde se dejaron los archivos, para
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-El archivo del portapapeles del editor.
+El archivo del portapapeles del editor. Con \fIclipboard_osc52=true\fP en \fI[Misc]\fP de
+\fI~/.config/bluerig/ini\fP una copia va también al portapapeles del terminal, con
+la secuencia OSC 52, en local y por ssh; tmux necesita
+\fIset \-g set\-clipboard on\fP\&. Un texto de más de 75000 bytes no se envía.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

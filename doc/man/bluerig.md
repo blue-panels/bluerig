@@ -1835,7 +1835,10 @@ current directory, it is used instead of the home or system-wide menu.
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: The clipboard file of the editor.
+: The clipboard file of the editor. With *clipboard_osc52=true* in *[Misc]* of
+*~/.config/bluerig/ini* a copy also goes to the clipboard of the terminal, by
+the OSC 52 sequence, locally and over ssh; tmux needs *set -g set-clipboard on*.
+A text longer than 75000 bytes is not sent.
 
 *~/.local/share/bluerig/macros*
 : The recorded [macros](#macros).

@@ -2773,7 +2773,10 @@ Lua скриптови који долазе са програмом.
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-Датотека размене уређивача.
+Датотека размене уређивача. Уз \fIclipboard_osc52=true\fP у одељку \fI[Misc]\fP датотеке
+\fI~/.config/bluerig/ini\fP копија иде и у оставу терминала, секвенцом OSC 52,
+локално и преко ssh; за tmux треба \fIset \-g set\-clipboard on\fP\&. Текст дужи од
+75000 бајтова се не шаље.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

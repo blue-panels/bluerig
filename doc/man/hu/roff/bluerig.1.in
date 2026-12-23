@@ -2821,7 +2821,10 @@ számára.
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-A szerkesztő vágólapfájlja.
+A szerkesztő vágólapfájlja. A \fI~/.config/bluerig/ini\fP fájl \fI[Misc]\fP
+szakaszában a \fIclipboard_osc52=true\fP beállítással a másolat a terminál
+vágólapjára is kikerül az OSC 52 szekvenciával, helyben és ssh\-n át; a tmuxhoz
+\fIset \-g set\-clipboard on\fP kell. A 75000 bájtnál hosszabb szöveg nem megy ki.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

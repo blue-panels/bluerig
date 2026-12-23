@@ -1828,7 +1828,10 @@ old_esc_mode_timeout микросекунди, уместо да се чека �
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: Датотека размене уређивача.
+: Датотека размене уређивача. Уз *clipboard_osc52=true* у одељку *[Misc]* датотеке
+*~/.config/bluerig/ini* копија иде и у оставу терминала, секвенцом OSC 52,
+локално и преко ssh; за tmux треба *set -g set-clipboard on*. Текст дужи од
+75000 бајтова се не шаље.
 
 *~/.local/share/bluerig/macros*
 : Снимљени [макрои](#macros).

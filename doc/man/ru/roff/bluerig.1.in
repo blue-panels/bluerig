@@ -2770,7 +2770,10 @@ Lua\-скрипты, которые поставляются с программ
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-Файл обмена редактора.
+Файл обмена редактора. С \fIclipboard_osc52=true\fP в разделе \fI[Misc]\fP файла
+\fI~/.config/bluerig/ini\fP копия попадает ещё и в буфер обмена терминала,
+последовательностью OSC 52, локально и через ssh; в tmux нужно
+\fIset \-g set\-clipboard on\fP\&. Текст длиннее 75000 байт не отправляется.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

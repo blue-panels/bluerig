@@ -1876,7 +1876,10 @@ használatos.
 számára.
 
 *~/.local/share/bluerig/clipboard*
-: A szerkesztő vágólapfájlja.
+: A szerkesztő vágólapfájlja. A *~/.config/bluerig/ini* fájl *[Misc]*
+szakaszában a *clipboard_osc52=true* beállítással a másolat a terminál
+vágólapjára is kikerül az OSC 52 szekvenciával, helyben és ssh-n át; a tmuxhoz
+*set -g set-clipboard on* kell. A 75000 bájtnál hosszabb szöveg nem megy ki.
 
 *~/.local/share/bluerig/macros*
 : A felvett [makrók](#macros).

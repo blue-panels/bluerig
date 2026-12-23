@@ -1825,7 +1825,10 @@ F-клавишами, пока этот модификатор нажат. Ну�
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: Файл обмена редактора.
+: Файл обмена редактора. С *clipboard_osc52=true* в разделе *[Misc]* файла
+*~/.config/bluerig/ini* копия попадает ещё и в буфер обмена терминала,
+последовательностью OSC 52, локально и через ssh; в tmux нужно
+*set -g set-clipboard on*. Текст длиннее 75000 байт не отправляется.
 
 *~/.local/share/bluerig/macros*
 : Записанные [макросы](#macros).

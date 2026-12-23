@@ -2780,7 +2780,10 @@ The places the files were left at, for
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-The clipboard file of the editor.
+The clipboard file of the editor. With \fIclipboard_osc52=true\fP in \fI[Misc]\fP of
+\fI~/.config/bluerig/ini\fP a copy also goes to the clipboard of the terminal, by
+the OSC 52 sequence, locally and over ssh; tmux needs \fIset \-g set\-clipboard on\fP\&.
+A text longer than 75000 bytes is not sent.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP
