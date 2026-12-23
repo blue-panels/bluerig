@@ -397,7 +397,7 @@ typedef void (*mc_runtime_loaded_action_callback_t) (const char *runtime_name, c
                                                      gpointer user_data);
 /* A menu action reuses invoke_action().  @menu_path is a stable, untranslated
  * top-level menu name.  Lower @position values are shown first among runtime
- * entries in that menu. */
+ * entries in that menu.  An entry with the label "-" is a line. */
 typedef void (*mc_runtime_menu_action_callback_t) (const char *id, const char *menu_path,
                                                    const char *label, const char *shortcut,
                                                    gint position, gpointer user_data);

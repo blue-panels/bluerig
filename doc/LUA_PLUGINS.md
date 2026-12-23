@@ -129,6 +129,7 @@ mc.macro {
         path = "Tools",
         label = "Decode Base64",
         position = 100,
+        separator = true, -- optional: a line before the entry
     },
     action = function (ev)
         -- ev is an editor.key-style event snapshot
@@ -157,7 +158,8 @@ is the stable, untranslated top-level menu name.  Existing names such as
 optional `label` defaults to `description`.  `position` ranges from -100000 to
 100000 and orders runtime-provided entries within the target menu; lower
 values appear first.  Entries with the same position retain script load and
-registration order.  Menu placement is independent of `listed`, which only
+registration order.  `separator` puts a line before the entry, unless it is
+the first of the scripts in the menu.  Menu placement is independent of `listed`, which only
 controls the **Run action** list.
 
 ### Processes

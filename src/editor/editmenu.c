@@ -224,6 +224,13 @@ create_runtime_menu_entries (const char *menu_path)
 
         if (g_strcmp0 (action->menu_path, menu_path) != 0)
             continue;
+        if (strcmp (action->label, "-") == 0)
+        {
+            // a line, but not before the first entry
+            if (entries != NULL)
+                entries = g_list_prepend (entries, menu_separator_new ());
+            continue;
+        }
 
         entry = menu_entry_new (action->label, MC_EDITOR_RUNTIME_ACTION_BASE + (long) i);
         if (action->shortcut != NULL)
