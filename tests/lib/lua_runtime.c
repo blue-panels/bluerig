@@ -1821,6 +1821,12 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The schema of GraphQL read from its introspection by the REST client */
+START_TEST (test_lua_rest_gqlschema) { run_rest_check ("gqlschema"); }
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The view of XML of the Preview and of the responses of rest: shared modules, as they ship,
    read by a script that checks them */
 START_TEST (test_lua_render_xml_view)
@@ -2447,6 +2453,7 @@ main (void)
     tcase_add_test (tc_core, test_lua_render_xml_view);
     tcase_add_test (tc_core, test_lua_rest_httpfile);
     tcase_add_test (tc_core, test_lua_rest_gqlfile);
+    tcase_add_test (tc_core, test_lua_rest_gqlschema);
     tcase_add_test (tc_core, test_lua_package_settings_are_shown_on_request);
     tcase_add_test (tc_core, test_lua_runtime_loads_the_shipped_editor_scripts);
 

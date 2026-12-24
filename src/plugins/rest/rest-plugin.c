@@ -44,6 +44,12 @@
  *                  the gutter of the file, those marked before not; first 0: none, but the
  *                  gutter is there
  *    select_row    id: the cursor of the collections on that row, marked as the one shown
+ *    set_schema    rows, a list of { id, parent, label, info, kind, icon, deprecated }; title:
+ *                  the tree Schema of a server of GraphQL; what is open stays open
+ *    schema_type   id: the cursor of the tree Schema on that type, its fields shown; jump: asked
+ *                  by the user, from a field of that type too
+ *    schema_unmark no field of the tree Schema marked any more
+ *    show_schema   the window Schema in the column at the right, under the collections, in front
  *    variables     operation, text: the window of the variables of an operation of GraphQL, in
  *                  the row at the bottom; its text, when it is another.  show: made when it is
  *                  not there, else nothing is; front: in front, with the focus
@@ -73,8 +79,8 @@
  *
  *  Signal "event", what and the rest by what: open (dir), close, send (request),
  *  save (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command
- *  of curl pasted in the URL), graphql_window (id: collections or variables, chosen in
- *  the menu Window and not open).
+ *  of curl pasted in the URL), graphql_window (id: collections, variables or schema, chosen
+ *  in the menu Window and not open).
  *
  *  F4 in a field of several lines of the request puts its text in a file of a directory of its
  *  own and opens that file in the editor: the field is read only while the file is open, and
@@ -128,6 +134,16 @@ typedef struct
     gboolean in_file;  // a definition of GraphQL, edited in its file
 } rest_node_t;
 
+/* A row of the tree Schema: what it is, and whether it is deprecated */
+typedef struct
+{
+    char *id;
+    char *kind;  // group, root, type, field, input, value, member, directive
+    char *icon;  // the name of its mark in the skin; NULL for none
+    gboolean deprecated;
+    gboolean marked;  // a field, by Space: Enter, F2 and F3 take those marked
+} rest_schema_node_t;
+
 /* A field in the editor: its file, the field */
 typedef struct
 {
@@ -157,13 +173,17 @@ typedef struct
     GThread *ticker;
     gint ticker_stop;
     int tick_pipe[2];
-    char *shown_id;     // of the request in the window of the request: the cursor of the tree on it
-    rest_vars_t *vars;  // the window of the variables; NULL when it is not open
-    gboolean graphql_kinds;  // the windows of GraphQL are in the menu Window
-    char *dir;               // of the collections, given by open; NULL: that of bluerig -R
-    int op_mark;             // the kind of mark of the lines of an operation of GraphQL; -1: none
-    char *marked;            // the file with those marks
-    gboolean gutter;         // asked for, for the marks to come
+    char *shown_id;  // of the request in the window of the request: the cursor of the tree on it
+    edit_tree_t *schema_tree;      // the window Schema; NULL when it is not open
+    rest_vars_t *vars;             // the window of the variables; NULL when it is not open
+    mctree_model_t *schema_model;  // its rows, kept when it is closed
+    char *schema_title;
+    gboolean graphql_kinds;        // the windows of GraphQL are in the menu Window
+    mctree_node_t *schema_opened;  // the type opened for the cursor of the file, closed after it
+    char *dir;                     // of the collections, given by open; NULL: that of bluerig -R
+    int op_mark;      // the kind of mark of the lines of an operation of GraphQL; -1: none
+    char *marked;     // the file with those marks
+    gboolean gutter;  // asked for, for the marks to come
 } rest_t;
 
 /* The mark of the lines of the operation of GraphQL of the cursor: a bar in the gutter, U+2503 in
@@ -961,6 +981,8 @@ rest_close (rest_t *r)
     rest_emit (r, "close", NULL, NULL);
     if (r->tree != NULL)
         (void) host->window_close (host, r->tree);
+    if (r->schema_tree != NULL)
+        (void) host->window_close (host, r->schema_tree);
     if (r->vars != NULL)
         (void) host->window_close (host, r->vars);
     if (r->request != NULL)
@@ -1032,7 +1054,9 @@ rest_window_state (const rest_t *r, const void *window)
 static void *
 rest_window_of (const rest_t *r, const char *name)
 {
-    return strcmp (name, "collections") == 0 ? (void *) r->tree : (void *) r->vars;
+    if (strcmp (name, "collections") == 0)
+        return r->tree;
+    return strcmp (name, "variables") == 0 ? (void *) r->vars : (void *) r->schema_tree;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1042,7 +1066,7 @@ rest_window_show (rest_t *r, const char *name)
 {
     if (rest_window_of (r, name) == NULL)
         rest_emit (r, "graphql_window", name, NULL);
-    // it has not come: told why
+    // it has not come: told why, or the schema is asked for first
     if (rest_window_of (r, name) != NULL)
         r->host->window_show (r->host, rest_window_of (r, name));
 }
@@ -1076,6 +1100,7 @@ rest_window_show (rest_t *r, const char *name)
 
 REST_WINDOW_KIND (collections, "collections", N_ ("C&ollections"))
 REST_WINDOW_KIND (variables, "variables", N_ ("Var&iables"))
+REST_WINDOW_KIND (schema, "schema", N_ ("Sche&ma"))
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -1087,6 +1112,7 @@ rest_graphql_kinds (rest_t *r)
     r->graphql_kinds = TRUE;
     r->host->window_kind (r->host, &rest_collections_kind, r);
     r->host->window_kind (r->host, &rest_variables_kind, r);
+    r->host->window_kind (r->host, &rest_schema_kind, r);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1117,6 +1143,457 @@ rest_tree_follow (rest_t *r)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+/* The tree Schema */
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_node_free (gpointer data)
+{
+    rest_schema_node_t *n = (rest_schema_node_t *) data;
+
+    g_free (n->id);
+    g_free (n->kind);
+    g_free (n->icon);
+    g_free (n);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The mark of a row by the section [graphql] of the skin, as the tree of the databases has those of
+   [query]: "call-char", and its color "call"; empty when the skin has none */
+static char *
+rest_schema_glyph (const rest_schema_node_t *n)
+{
+    char *key, *glyph;
+
+    if (n == NULL || n->icon == NULL)
+        return g_strdup ("");
+    key = g_strconcat (n->icon, "-char", (char *) NULL);
+    glyph = mc_skin_get ("graphql", key, "");
+    g_free (key);
+    return glyph;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* A field marked has a star in place of its mark */
+static void
+rest_schema_icon (edit_tree_t *tree, const mctree_node_t *node, GString *icon, int *color)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+    char *glyph, *fg;
+
+    (void) tree;
+    if (n == NULL)
+        return;
+    if (n->marked)
+    {
+        g_string_append_c (icon, '*');
+        *color = mc_skin_color_on ("editor", "_default_", "yellow");
+        return;
+    }
+    glyph = rest_schema_glyph (n);
+    g_string_append (icon, glyph);
+    g_free (glyph);
+    fg = n->icon != NULL ? mc_skin_get ("graphql", n->icon, "") : NULL;
+    if (fg != NULL && *fg != '\0')
+        *color = mc_skin_color_on ("editor", "_default_", fg);
+    g_free (fg);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* With no mark in the skin, a field with arguments tells of them after its name */
+static void
+rest_schema_row (edit_tree_t *tree, const mctree_node_t *node, GString *name, GString *info)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    (void) tree;
+    g_string_append (name, node->key != NULL ? node->key : "");
+    if (node->value != NULL)
+        g_string_append (info, node->value);
+    if (n != NULL && g_strcmp0 (n->icon, "call") == 0)
+    {
+        char *glyph = rest_schema_glyph (n);
+
+        if (*glyph == '\0')
+            g_string_append (name, "()");
+        g_free (glyph);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The fields marked not marked any more, but those of @type; NULL: none stays */
+static void
+rest_schema_unmark (rest_t *r, const mctree_node_t *type)
+{
+    guint i;
+
+    if (r->schema_model == NULL)
+        return;
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && (type == NULL || node->parent != type))
+            ((rest_schema_node_t *) node->data)->marked = FALSE;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Tell the script of a key on the row @id, with the fields marked, in their order */
+static void
+rest_schema_emit (rest_t *r, const char *what, const char *id)
+{
+    GVariantDict dict;
+    GVariantBuilder marked;
+    guint i;
+
+    g_variant_builder_init (&marked, G_VARIANT_TYPE_STRING_ARRAY);
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+        const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+        if (n != NULL && n->marked)
+            g_variant_builder_add (&marked, "s", n->id);
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "what", "s", what);
+    g_variant_dict_insert (&dict, "id", "s", id);
+    g_variant_dict_insert_value (&dict, "marked", g_variant_builder_end (&marked));
+    r->host->service_emit (r->host, REST_SERVICE, "event", g_variant_dict_end (&dict));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static gboolean
+rest_schema_any_marked (const rest_t *r)
+{
+    guint i;
+
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && ((const rest_schema_node_t *) node->data)->marked)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The cursor of the tree on the type @id, that of the selection the cursor of the file is in, and
+   its fields shown; on a field of it already, it stays.  The type opened before for the same is
+   closed */
+static void
+rest_schema_follow (rest_t *r, const char *id, gboolean jump)
+{
+    mctree_node_t *type = NULL;
+    const mctree_node_t *n;
+    guint i;
+
+    if (r->schema_tree == NULL || r->schema_model == NULL)
+        return;
+    for (i = 0; i < r->schema_model->nodes->len && type == NULL; i++)
+    {
+        mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && strcmp (((const rest_schema_node_t *) node->data)->id, id) == 0)
+            type = node;
+    }
+    if (type == NULL)
+        return;
+    for (n = edit_tree_current (r->schema_tree); n != NULL && !jump; n = n->parent)
+        if (n == type)
+            return;
+    // gone there by the user: what is open stays, to go back to
+    if (jump)
+        r->schema_opened = NULL;
+    if (r->schema_opened != NULL && r->schema_opened != type)
+    {
+        r->schema_opened->expanded = FALSE;
+        r->schema_opened = NULL;
+    }
+    if (!type->expanded)
+    {
+        type->expanded = TRUE;
+        if (!jump)
+            r->schema_opened = type;
+    }
+    mctree_view_goto_node (r->schema_tree->view, type);
+    // the type at the top, its fields under it
+    r->schema_tree->view->top =
+        CLAMP ((int) mctree_view_row_count (r->schema_tree->view) - r->schema_tree->view->page_rows,
+               0, r->schema_tree->view->cursor);
+    if (widget_get_state (WIDGET (r->schema_tree), WST_VISIBLE))
+        widget_draw (WIDGET (r->schema_tree));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The names of the types and of the root types stand out, the deprecated are gray; the type of a
+   field, at the right, in the color of types */
+static void
+rest_schema_colors (edit_tree_t *tree, const mctree_node_t *node, int *name, int *info)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    (void) tree;
+    if (n == NULL)
+        return;
+    if (n->deprecated)
+        *name = mc_skin_color_on ("editor", "_default_", "gray");
+    else if (strcmp (n->kind, "root") == 0 || strcmp (n->kind, "group") == 0)
+        *name = mc_skin_color_on ("editor", "_default_", "white");
+    if (strcmp (n->kind, "link") == 0)
+        *name = mc_skin_color_on ("editor", "_default_", "brightcyan");
+    if (strcmp (n->kind, "field") == 0 || strcmp (n->kind, "input") == 0
+        || strcmp (n->kind, "arg") == 0)
+        *info = mc_skin_color_on ("editor", "_default_", "brightcyan");
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Enter with fields marked: the script puts those into the query; else on a field, that field; on
+   a type, its fields; on another row, it opens and closes, as the arrows do */
+static gboolean
+rest_schema_activate (edit_tree_t *tree, mctree_node_t *node)
+{
+    rest_t *r = (rest_t *) tree->data;
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    if (n == NULL)
+        return FALSE;
+    if (rest_schema_any_marked (r))
+        rest_schema_emit (r, "schema_type", n->id);
+    else if (strcmp (n->kind, "field") == 0)
+        rest_emit (r, "schema_insert", n->id, NULL);
+    else if (strcmp (n->kind, "type") == 0 || strcmp (n->kind, "root") == 0)
+        rest_schema_emit (r, "schema_type", n->id);
+    else if (strcmp (n->kind, "arg") == 0 || strcmp (n->kind, "link") == 0)
+        rest_emit (r, "schema_goto", n->id, NULL);
+    else
+        return FALSE;
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static gboolean
+rest_schema_key (edit_tree_t *tree, mctree_node_t *node, int key)
+{
+    rest_t *r = (rest_t *) tree->data;
+    const rest_schema_node_t *n = node != NULL ? (const rest_schema_node_t *) node->data : NULL;
+
+    switch (key)
+    {
+    case KEY_F (1):
+        rest_help ();
+        return TRUE;
+    case KEY_F (2):
+        if (n != NULL)
+            rest_schema_emit (r, "schema_fragment", n->id);
+        return TRUE;
+    case KEY_F (3):
+        if (n != NULL)
+            rest_schema_emit (r, "schema_query", n->id);
+        return TRUE;
+    case ' ':
+    case KEY_IC:
+        // a field marked or not, the cursor down; those marked are of one type
+        if (n == NULL)
+            return TRUE;
+        if (strcmp (n->kind, "arg") == 0)
+        {
+            const char *dot = strrchr (n->id, '.');
+
+            message (D_NORMAL, _ ("Schema"),
+                     _ ("%s is an argument, not a field.\n"
+                        "The fields to mark are in the type the field gives:\n"
+                        "Enter on the row with the arrow goes there."),
+                     dot != NULL ? dot + 1 : node->key);
+            return TRUE;
+        }
+        // its fields are what is to be marked
+        if (strcmp (n->kind, "link") == 0)
+        {
+            rest_emit (r, "schema_goto", n->id, NULL);
+            return TRUE;
+        }
+        if (strcmp (n->kind, "field") != 0)
+            return TRUE;
+        rest_schema_unmark (r, node->parent);
+        ((rest_schema_node_t *) node->data)->marked = !n->marked;
+        mctree_view_move (tree->view, 1);
+        widget_draw (WIDGET (tree));
+        return TRUE;
+    case KEY_F (4):
+        if (n != NULL)
+            rest_emit (r, "schema_sdl", n->id, NULL);
+        return TRUE;
+    case KEY_F (5):
+        rest_emit (r, "schema_refresh", NULL, NULL);
+        return TRUE;
+    case KEY_F (7):
+    {
+        char *text = input_dialog (_ ("Find"), _ ("The name of a type or a field:"), "rest-schema",
+                                   "", INPUT_COMPLETE_NONE);
+
+        if (text != NULL && *text != '\0' && !mctree_view_search_model (tree->view, text))
+            message (D_NORMAL, _ ("Find"), _ ("No %s in the schema"), text);
+        g_free (text);
+        widget_draw (WIDGET (tree));
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_buttonbar (edit_tree_t *tree, WButtonBar *bb)
+{
+    (void) tree;
+    buttonbar_set_label (bb, 2, _ ("Fragment"), NULL, NULL);
+    buttonbar_set_label (bb, 3, _ ("Query"), NULL, NULL);
+    buttonbar_set_label (bb, 4, _ ("SDL"), NULL, NULL);
+    buttonbar_set_label (bb, 5, _ ("Refresh"), NULL, NULL);
+    buttonbar_set_label (bb, 7, _ ("Find"), NULL, NULL);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_closed (edit_tree_t *tree)
+{
+    rest_t *r = (rest_t *) tree->data;
+
+    r->schema_tree = NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static const edit_tree_ops_t rest_schema_ops = {
+    .row = rest_schema_row,
+    .icon = rest_schema_icon,
+    .colors = rest_schema_colors,
+    .activate = rest_schema_activate,
+    .key = rest_schema_key,
+    .buttonbar = rest_schema_buttonbar,
+    .closed = rest_schema_closed,
+};
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_set_schema (rest_t *r, GVariant *args)
+{
+    GVariant *rows = g_variant_lookup_value (args, "rows", NULL);
+    GHashTable *by_id = g_hash_table_new (g_str_hash, g_str_equal);
+    GHashTable *open = NULL;
+    char *title = rest_dup_string (args, "title");
+    guint i;
+
+    // what was open stays open; the roots are open the first time
+    if (r->schema_model != NULL)
+    {
+        open = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+        for (i = 0; i < r->schema_model->nodes->len; i++)
+        {
+            const mctree_node_t *n = g_ptr_array_index (r->schema_model->nodes, i);
+
+            if (n->expanded && n->data != NULL)
+                g_hash_table_add (open, g_strdup (((const rest_schema_node_t *) n->data)->id));
+        }
+    }
+    if (r->schema_tree != NULL)
+        mctree_view_set_model (r->schema_tree->view, NULL);
+    if (r->schema_model != NULL)
+        mctree_model_free (r->schema_model);
+    r->schema_opened = NULL;
+    r->schema_model = mctree_model_new (G_MAXSIZE);
+    (void) mctree_model_add_node (r->schema_model, NULL, MCTREE_NODE_ROOT, "", NULL);
+    r->schema_model->root->expanded = TRUE;
+
+    if (rows != NULL && g_variant_is_container (rows)
+        && !g_variant_is_of_type (rows, G_VARIANT_TYPE_VARDICT))
+    {
+        GVariantIter iter;
+        GVariant *item;
+
+        g_variant_iter_init (&iter, rows);
+        while ((item = g_variant_iter_next_value (&iter)) != NULL)
+        {
+            GVariant *d = rest_unbox (item);
+
+            if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
+            {
+                char *id = rest_dup_string (d, "id");
+                char *parent = rest_dup_string (d, "parent");
+                char *label = rest_dup_string (d, "label");
+                char *info = rest_dup_string (d, "info");
+                char *kind = rest_dup_string (d, "kind");
+                gboolean deprecated = FALSE;
+
+                (void) g_variant_lookup (d, "deprecated", "b", &deprecated);
+                if (id != NULL && label != NULL)
+                {
+                    mctree_node_t *p = parent != NULL && *parent != '\0'
+                        ? g_hash_table_lookup (by_id, parent)
+                        : NULL;
+                    mctree_node_t *node = mctree_model_add_node (
+                        r->schema_model, p != NULL ? p : r->schema_model->root, MCTREE_NODE_OBJECT,
+                        label, info != NULL && *info != '\0' ? info : NULL);
+                    rest_schema_node_t *n = g_new0 (rest_schema_node_t, 1);
+
+                    n->id = g_strdup (id);
+                    n->kind = g_strdup (kind != NULL ? kind : "");
+                    n->icon = rest_dup_string (d, "icon");
+                    n->deprecated = deprecated;
+                    mctree_node_set_data (node, n, rest_schema_node_free);
+                    node->expanded = open != NULL ? g_hash_table_contains (open, id)
+                                                  : g_strcmp0 (kind, "root") == 0;
+                    g_hash_table_insert (by_id, n->id, node);
+                }
+                g_free (id);
+                g_free (parent);
+                g_free (label);
+                g_free (info);
+                g_free (kind);
+            }
+            g_variant_unref (d);
+            g_variant_unref (item);
+        }
+    }
+    if (rows != NULL)
+        g_variant_unref (rows);
+    g_hash_table_destroy (by_id);
+    if (open != NULL)
+        g_hash_table_destroy (open);
+    if (title != NULL)
+    {
+        g_free (r->schema_title);
+        r->schema_title = title;
+    }
+    if (r->schema_tree != NULL)
+    {
+        edit_tree_set_model (r->schema_tree, r->schema_model);
+        if (r->schema_title != NULL)
+            edit_tree_set_title (r->schema_tree, r->schema_title);
+        edit_tree_rebuild (r->schema_tree);
+    }
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The window of the variables tells the script: what, the text and, to complete, the offset */
 static void
 rest_vars_emit (rest_t *r, const char *what, const char *text, gsize offset)
@@ -1289,6 +1766,36 @@ rest_vars_offers (rest_t *r, GVariant *args)
     }
     g_array_free (offers, TRUE);
     return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The window Schema, made the first time, under the collections in the column at the right */
+static void
+rest_show_schema (rest_t *r)
+{
+    mc_editor_host_t *host = r->host;
+
+    if (r->schema_tree == NULL && host->window_dock_right != NULL)
+    {
+        WRect area;
+
+        host->window_area (host, &area);
+        r->schema_tree = edit_tree_new (r->schema_title != NULL ? r->schema_title : _ ("Schema"),
+                                        &rest_schema_ops, r);
+        // where the cursor of the file is, seen from the file
+        r->schema_tree->show_unfocused_cursor = TRUE;
+        if (r->schema_model != NULL)
+        {
+            edit_tree_set_model (r->schema_tree, r->schema_model);
+            edit_tree_rebuild (r->schema_tree);
+        }
+        host->window_add (host, r->schema_tree);
+        host->window_dock_right (host, r->schema_tree,
+                                 CLAMP (area.cols * REST_TREE_SIZE / 100, 24, area.cols / 2));
+    }
+    if (r->schema_tree != NULL)
+        host->window_show (host, r->schema_tree);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1528,6 +2035,8 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     }
     if (args != NULL && strcmp (method, "mark_lines") == 0)
         return rest_mark_lines (r, args);
+    if (args != NULL && strcmp (method, "set_schema") == 0)
+        return rest_set_schema (r, args);
     if (args != NULL && strcmp (method, "variables") == 0)
         return rest_show_vars (r, args);
     if (strcmp (method, "variables_complete") == 0)
@@ -1538,6 +2047,31 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     }
     if (args != NULL && strcmp (method, "variables_offer") == 0)
         return rest_vars_offers (r, args);
+    if (args != NULL && strcmp (method, "schema_type") == 0)
+    {
+        const char *id = NULL;
+
+        if (g_variant_lookup (args, "id", "&s", &id))
+        {
+            gboolean jump = FALSE;
+
+            (void) g_variant_lookup (args, "jump", "b", &jump);
+            rest_schema_follow (r, id, jump);
+        }
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "schema_unmark") == 0)
+    {
+        rest_schema_unmark (r, NULL);
+        if (r->schema_tree != NULL)
+            widget_draw (WIDGET (r->schema_tree));
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "show_schema") == 0)
+    {
+        rest_show_schema (r);
+        return rest_answer_empty ();
+    }
     if (args != NULL && strcmp (method, "select_row") == 0)
     {
         const char *id = NULL;
@@ -1748,6 +2282,9 @@ rest_plugin_close (void *plugin_data)
     r->host->service_unregister (r->host, REST_SERVICE);
     if (r->model != NULL)
         mctree_model_free (r->model);
+    if (r->schema_model != NULL)
+        mctree_model_free (r->schema_model);
+    g_free (r->schema_title);
     if (r->pending != NULL)
         g_variant_unref (r->pending);
     g_ptr_array_free (r->edits, TRUE);

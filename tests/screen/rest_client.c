@@ -27,6 +27,8 @@
 #include "tests/screen/editor.h"
 #include "tests/screen/lua.h"
 
+#include <glib/gstdio.h>
+
 #include "lib/plugin-service.h"
 
 #include "src/editor/editdock.h"
@@ -125,6 +127,16 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         g_variant_dict_insert (&d, "status", "x", (gint64) 200);
         g_variant_dict_insert (&d, "total_ms", "x", (gint64) 1);
         g_variant_dict_insert (&d, "body_size", "x", (gint64) strlen (body));
+    }
+    else if (strcmp (method, "write_private") == 0)
+    {
+        const char *path = NULL, *text = NULL;
+
+        ck_assert (g_variant_lookup (args, "path", "&s", &path));
+        ck_assert (g_variant_lookup (args, "data", "&s", &text));
+        ck_assert (g_file_set_contents (path, text, -1, NULL));
+        (void) g_chmod (path, 0600);
+        g_variant_dict_insert (&d, "written", "b", TRUE);
     }
     else if (strcmp (method, "read_body") == 0)
     {
@@ -729,18 +741,204 @@ window_titled (const char *start)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* What gqlls answers the last request */
+/* What gqlls answers the last request; @moved: that of the cursor of the file, moved for it */
 static void
-lsp_answer (const char *json)
+lsp_answer (const char *json, gboolean moved)
 {
     GVariantDict dict;
 
+    if (moved)
+    {
+        GList *l;
+
+        // the file in front
+        for (l = g_list_last (GROUP (dlg)->widgets); l != NULL; l = g_list_previous (l))
+            if (edit_widget_is_editor (CONST_WIDGET (l->data)))
+            {
+                widget_select (WIDGET (l->data));
+                break;
+            }
+        idle ();
+        key (KEY_DOWN);
+        idle ();
+        ck_assert_str_eq (lsp_asked, "gqlls/typeAt");
+    }
     g_variant_dict_init (&dict, NULL);
     g_variant_dict_insert (&dict, "id", "t", (guint64) 7);
     g_variant_dict_insert (&dict, "json", "s", json);
     mc_service_emit ("lsp", "response", g_variant_dict_end (&dict));
     idle ();
 }
+
+/* --------------------------------------------------------------------------------------------- */
+
+static const char introspection[] =
+    "{\"data\": {\"__schema\": {\"queryType\": {\"name\": \"Query\"}, \"mutationType\": null, "
+    "\"subscriptionType\": null, \"types\": ["
+    "{\"kind\": \"OBJECT\", \"name\": \"Query\", \"fields\": [{\"name\": \"orders\", \"args\": ["
+    "{\"name\": \"first\", \"type\": {\"kind\": \"SCALAR\", \"name\": \"ID\", \"ofType\": null}, "
+    "\"defaultValue\": \"10\"}], "
+    "\"type\": {\"kind\": \"LIST\", \"name\": null, \"ofType\": {\"kind\": \"OBJECT\", "
+    "\"name\": \"Order\", \"ofType\": null}}, \"isDeprecated\": false}]},"
+    "{\"kind\": \"OBJECT\", \"name\": \"Order\", \"description\": \"An order\", \"fields\": "
+    "[{\"name\": \"id\", \"args\": [], \"type\": {\"kind\": \"SCALAR\", \"name\": \"ID\", "
+    "\"ofType\": null}, \"isDeprecated\": false}, {\"name\": \"total\", \"args\": [], "
+    "\"type\": {\"kind\": \"SCALAR\", \"name\": \"ID\", \"ofType\": null}, "
+    "\"isDeprecated\": false}]},"
+    "{\"kind\": \"SCALAR\", \"name\": \"ID\"},"
+    "{\"kind\": \"OBJECT\", \"name\": \"__Type\", \"fields\": []}"
+    "], \"directives\": []}}}";
+
+/* GraphQL > Schema with none kept: asked, read from the server, kept in the cache with the
+   configuration of the language server, shown in the window Schema; Enter on a field puts it into
+   the file */
+START_TEST (test_graphql_schema)
+{
+    char *cache = g_build_filename (home, "cache", (char *) NULL);
+    char *found = NULL;
+    GDir *d;
+    const char *name;
+    char *root;
+
+    g_setenv ("XDG_CACHE_HOME", cache, TRUE);
+    answer ("Update schema", T_ENTER);
+    graphql_action ("shop.graphql", shop, "rest:graphql-schema");
+    ck_assert (answered ());
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_str_eq (g_ptr_array_index (sent, 0), "http://h/graphql");
+    ck_assert (strstr (sent_body, "IntrospectionQuery") != NULL);
+    ck_assert (strstr (sent_body, "specifiedByURL") != NULL);
+    reply = introspection;
+    respond ();
+    ck_shown ("Schema (3)");
+    // when it was read, in the status line
+    ck_shown ("schema ");
+    ck_shown ("Query");
+    ck_shown ("orders");
+    ck_shown ("[Order]");
+    ck_assert (!shown ("__Type"));
+
+    // kept: the JSON as it came, the configuration of the language server beside it
+    root = g_build_filename (cache, "bluerig", "graphql", (char *) NULL);
+    d = g_dir_open (root, 0, NULL);
+    ck_assert_ptr_nonnull (d);
+    while ((name = g_dir_read_name (d)) != NULL)
+        if (strlen (name) == 16)
+            found = g_build_filename (root, name, ".graphqlrc.yml", (char *) NULL);
+    g_dir_close (d);
+    ck_assert_ptr_nonnull (found);
+    {
+        char *text = NULL;
+
+        ck_assert (g_file_get_contents (found, &text, NULL, NULL));
+        ck_assert (strstr (text, "schema: ") != NULL);
+        ck_assert (strstr (text, "/**/*.{graphql,gql}") != NULL);
+        g_free (text);
+    }
+
+    // Enter on the field: it goes into the file at the cursor, braces for a type of fields
+    key (KEY_DOWN);
+    key ('\n');
+    idle ();
+    ck_shown ("orders {  }# @endpoint");
+
+    // Enter on a type, its fields put in by gqlls: the request, its edits applied
+    (void) window_titled ("Schema");
+    key (KEY_HOME);
+    key ('\n');
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/typeEdit");
+    {
+        GVariantDict dict;
+
+        g_variant_dict_init (&dict, NULL);
+        g_variant_dict_insert (&dict, "id", "t", (guint64) 7);
+        g_variant_dict_insert (&dict, "json", "s",
+                               "{\"edits\": [{\"from\": 0, \"to\": 0, \"text\": \"TYPED \"}]}");
+        mc_service_emit ("lsp", "response", g_variant_dict_end (&dict));
+        idle ();
+    }
+    ck_shown ("TYPED orders {  }# @endpoint");
+    // F2 and F3: a fragment, a query; F4 the SDL
+    (void) window_titled ("Schema");
+    g_free (lsp_asked);
+    lsp_asked = NULL;
+    key (KEY_F (3));
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/typeEdit");
+    ck_assert_ptr_null (strstr (lsp_params, "'fields':"));
+    // on a type, of whatever gives it; on a field of the root, of that field
+    ck_assert_ptr_null (strstr (lsp_params, "'field':"));
+    key (KEY_HOME);
+    key (KEY_DOWN);
+    key (KEY_F (3));
+    idle ();
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'root': <'Query'>"));
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'field': <'orders'>"));
+
+    // the cursor of the file in a selection of Order: the tree goes to it, its fields shown
+    ck_assert (!shown ("total"));
+    lsp_answer ("{\"type\": \"Order\"}", TRUE);
+    ck_shown ("total");
+    // Space marks a field, the cursor down; Enter puts in those marked
+    (void) window_titled ("Schema");
+    key (KEY_DOWN);
+    key (' ');
+    key (' ');
+    ck_shown ("* id");
+    ck_shown ("* total");
+    key ('\n');
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/typeEdit");
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'type': <'Order'>"));
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'fields':"));
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'id'"));
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'total'"));
+    // refused: the marks stay; done: they go
+    lsp_answer ("{\"edits\": []}", FALSE);
+    ck_shown ("* id");
+    (void) window_titled ("Schema");
+    key ('\n');
+    idle ();
+    lsp_answer ("{\"edits\": [{\"from\": 0, \"to\": 0, \"text\": \"MARKED \"}]}", FALSE);
+    ck_shown ("MARKED TYPED");
+    ck_assert (!shown ("* id"));
+
+    // a field opens to its arguments and to the type it gives; Enter on that goes there
+    (void) window_titled ("Schema");
+    key (KEY_HOME);
+    key (KEY_DOWN);
+    ck_shown ("orders()");
+    ck_assert (!shown ("first: 10"));
+    key (KEY_RIGHT);
+    ck_shown ("first: 10");
+    ck_shown ("\xe2\x86\x92 Order");
+    // an argument is no field to be marked: told so
+    key (KEY_DOWN);
+    answer ("first is an argument", T_ENTER);
+    key (' ');
+    ck_assert (answered ());
+    ck_assert (!shown ("* first"));
+    key (KEY_UP);
+    // marked, open or not
+    key (' ');
+    ck_shown ("* orders");
+    key (KEY_UP);
+    key (' ');
+    ck_assert (!shown ("* orders"));
+    key (KEY_DOWN);
+    key ('\n');
+    idle ();
+    key (KEY_DOWN);
+    key (' ');
+    ck_shown ("* id");
+
+    g_unsetenv ("XDG_CACHE_HOME");
+    g_free (found);
+    g_free (root);
+    g_free (cache);
+}
+END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -856,7 +1054,7 @@ START_TEST (test_graphql_variables_filled)
     idle ();
     ck_shown ("|query One  ");
     ck_assert_str_eq (lsp_asked, "gqlls/variablesFill");
-    lsp_answer ("{\"variables\": \"{ \\\"code\\\": \\\"\\\" }\"}");
+    lsp_answer ("{\"variables\": \"{ \\\"code\\\": \\\"\\\" }\"}", FALSE);
     ck_shown ("{ \"code\": \"\" }");
     // looking at an operation writes nothing
     ck_file_text ("f.graphql.var", "");
@@ -891,7 +1089,8 @@ START_TEST (test_graphql_values)
     ck_assert_ptr_nonnull (strstr (lsp_params, "'asked': <true>"));
     answer ("Variables", T_ENTER);
     lsp_answer ("[{\"label\": \"Ask the server\", \"insertText\": \"\", "
-                "\"data\": {\"ask\": \"query Values { x { code } }\"}}]");
+                "\"data\": {\"ask\": \"query Values { x { code } }\"}}]",
+                FALSE);
     ck_assert (answered ());
     ck_assert_int_eq (sent->len, 1);
     ck_assert_ptr_nonnull (strstr (sent_body, "query Values { x { code } }"));
@@ -901,10 +1100,10 @@ START_TEST (test_graphql_values)
     respond ();
     ck_assert_str_eq (lsp_asked, "gqlls/responseValues");
     ck_assert_ptr_nonnull (strstr (lsp_params, "query Values"));
-    lsp_answer ("{\"types\": 1}");
+    lsp_answer ("{\"types\": 1}", FALSE);
     ck_assert_str_eq (lsp_asked, "gqlls/variables");
     answer ("Variables", T_ENTER);
-    lsp_answer ("[{\"label\": \"EU\", \"insertText\": \"EU\", \"detail\": \"Europe\"}]");
+    lsp_answer ("[{\"label\": \"EU\", \"insertText\": \"EU\", \"detail\": \"Europe\"}]", FALSE);
     ck_assert (answered ());
     ck_shown ("{\"c\": \"EU\"}");
     // the operation itself: its values are kept too
@@ -978,6 +1177,7 @@ START_TEST (test_graphql_windows)
     kind->show (data);
     idle ();
     ck_shown ("[Collections]");
+    ck_assert_ptr_nonnull (window_kind ("rest.schema", &data));
 }
 END_TEST
 
@@ -1259,6 +1459,7 @@ main (void)
     tcase_add_test (tc_core, test_graphql_tree);
     tcase_add_test (tc_core, test_graphql_layout);
     tcase_add_test (tc_core, test_graphql_variables);
+    tcase_add_test (tc_core, test_graphql_schema);
     tcase_add_test (tc_core, test_graphql_environment);
     tcase_add_test (tc_core, test_graphql_variables_window);
     tcase_add_test (tc_core, test_graphql_variables_filled);

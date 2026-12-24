@@ -36,6 +36,7 @@
 
 local httpfile = require("httpfile")
 local gqlfile = require("gqlfile")
+local gqlschema = require("gqlschema")
 local jsonparse = require("jsonparse")
 local checks = require("checks")
 local importers = require("importers")
@@ -70,6 +71,7 @@ local view = 1        -- the index in VIEWS
 local window = nil    -- the id of the window of the viewer with the response
 local errors_window = nil  -- the id of the window of the errors of a response of GraphQL
 local listed = {}     -- the errors of that window, by its lines from 1: { path, line, column }
+local sdl_window = nil  -- the window of the viewer with the SDL of a type
 local report = nil    -- the id of the window of the report of a run
 local values = {}     -- the values the user gave for {{name}}
 local given = {}      -- the values given on by ">> name = ..." of the requests before
@@ -857,6 +859,8 @@ end
 
 -- The scripts of the requests, made below
 local request_hooks, script_code, trust_scripts, load_scripts
+-- The response of an introspection, made below
+local schema_response
 -- The response to a question for the values of a field, made below
 local values_response
 
@@ -1566,6 +1570,17 @@ http:on("finished", function(args)
     end
     local done = current
     current = nil
+    if done.schema ~= nil then
+        local result = http:call("result", { session = session, id = done.id })
+        local body = nil
+        if result ~= nil and result.state ~= "cancelled" and (result.status or 0) > 0 then
+            body = read_body(done.id, result.body_size)
+        end
+        release(done.id)
+        mc.ui.status("")
+        schema_response(done, result or { state = "error", error = "no result" }, body)
+        return
+    end
     if done.values ~= nil then
         local result = http:call("result", { session = session, id = done.id })
         local body = nil
@@ -1670,7 +1685,9 @@ http:on("finished", function(args)
 end)
 
 viewer:on("closed", function(args)
-    if args.id == window then
+    if args.id == sdl_window then
+        sdl_window = nil
+    elseif args.id == window then
         window = nil
     elseif args.id == report then
         report = nil
@@ -2330,6 +2347,18 @@ mc.macro {
 }
 
 ------------------------------------------------------------------------
+-- The schema of GraphQL
+--
+-- Kept in $XDG_CACHE_HOME/bluerig/graphql/<project>/<key>.json, the JSON of
+-- the introspection as it came, <project> the first bytes of the SHA-256 of
+-- the directory of the file, <key> those of the SHA-256 of a random salt
+-- of the user's alone, the endpoint without its query and its user, the
+-- environment and the values of the headers of authorization: a server
+-- that gives another schema to another token has a file for each, and no
+-- token can be read back from a name.  <key>.meta tells, with no value of a
+-- header, where it came from.  .graphqlrc.yml there names the schema last
+-- read for the language server.
+
 -- A message of GraphQL, its lines cut at the words to fit the screen: what
 -- a server says comes as one long line
 local function graphql_message(text)
@@ -2348,6 +2377,327 @@ local function graphql_message(text)
         out[#out + 1] = line
     end
     mc.ui.message("GraphQL", table.concat(out, "\n"))
+end
+
+local SCHEMA_SALT = "salt"
+local schema_state = nil  -- { schema, editor, path, dir, title }: the one in the window Schema
+local type_edit_asked = nil  -- the id of the request of gqlls/typeEdit going
+local type_at_asked = nil    -- the id of the last request of gqlls/typeAt
+
+local function cache_root()
+    local base = os.getenv("XDG_CACHE_HOME")
+    if base == nil or base == "" then
+        base = (os.getenv("HOME") or "/tmp") .. "/.cache"
+    end
+    return base .. "/bluerig/graphql"
+end
+
+local function sha256(data)
+    local r = http:call("file_hash", { data = data })
+    return r ~= nil and r.sha256 or nil
+end
+
+-- A directory of the user's alone, made when it is not there
+local function private_dir(path)
+    local r = mc.process.run {
+        command = "mkdir -p -m 700 '" .. path:gsub("'", "'\\''") .. "' && chmod 700 '"
+            .. path:gsub("'", "'\\''") .. "'",
+    }
+    return r ~= nil and r.exit_code == 0
+end
+
+-- A file written whole or not at all, the user's alone: a file beside it,
+-- then renamed over it
+local function write_atomic(path, text)
+    local tmp = path .. ".tmp" .. tostring(os.time())
+    local ok, err = http:call("write_private", { path = tmp, data = text })
+    if ok == nil then
+        os.remove(tmp)
+        return nil, tostring(err)
+    end
+    local renamed, rerr = os.rename(tmp, path)
+    if not renamed then
+        os.remove(tmp)
+        return nil, tostring(rerr)
+    end
+    return true
+end
+
+-- The salt of the keys, made the first time: random bytes, as hex
+local function schema_salt(root)
+    local path = root .. "/" .. SCHEMA_SALT
+    local salt = read_text(path)
+    if salt ~= nil and #salt >= 32 then
+        return salt
+    end
+    local f = io.open("/dev/urandom", "rb")
+    if f == nil then
+        return nil
+    end
+    local bytes = f:read(32)
+    f:close()
+    salt = bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end)
+    if not write_atomic(path, salt) then
+        return nil
+    end
+    return salt
+end
+
+-- The directory of the schemas of the project of the file path, made, and
+-- the project: the root and the cache of the language server of the file
+-- when it has one, so that it reads the schema; else the directory of the
+-- file, named the same way
+local function schema_dir(path)
+    local root = cache_root()
+    local served = lsp:call("root", { path = path })
+    if served ~= nil and served.cache_dir ~= nil and served.backend == "graphql" then
+        if not private_dir(served.cache_dir) then
+            return nil
+        end
+        return served.cache_dir, root, served.root
+    end
+    local dir = dir_of(path)
+    local hash = sha256(dir)
+    if hash == nil or not private_dir(root .. "/" .. hash:sub(1, 16)) then
+        return nil
+    end
+    return root .. "/" .. hash:sub(1, 16), root, dir
+end
+
+-- The values of a request ready to go that make its schema its own: the
+-- URL without query and user, the headers of authorization
+local function schema_key(salt, spec, env)
+    local url = (spec.url or ""):gsub("[?#].*$", ""):gsub("^(%a[%w+.-]*://)[^@/]*@", "%1")
+    local auth = {}
+    for _, h in ipairs(spec.headers or {}) do
+        local name = h.name:lower()
+        if name == "authorization" or name == "cookie" or name:match("key") or name:match("token") then
+            auth[#auth + 1] = name .. "=" .. h.value
+        end
+    end
+    if spec.auth ~= nil then
+        auth[#auth + 1] = tostring(spec.auth.user) .. ":" .. tostring(spec.auth.password)
+    end
+    table.sort(auth)
+    local hash = sha256(salt .. "\n" .. url .. "\n" .. (env or "") .. "\n" .. table.concat(auth, "\n"))
+    return hash ~= nil and hash:sub(1, 24) or nil, url
+end
+
+-- The request of the introspection of the file of editor: the file and the
+-- request for start(), its directory, the file read; nil and why
+local function introspection_of(editor, full)
+    local path = editor:path()
+    local text = editor:text()
+    local parsed, perr = gqlfile.parse(text or "")
+    if parsed == nil then
+        return nil, string.format("Line %d: %s", perr.line, perr.message)
+    end
+    local op = { name = "IntrospectionQuery", line = 1, last = 1 }
+    local file, request = gqlfile.request(parsed.head, op, { query = gqlschema.query(full) })
+    if file == nil then
+        return nil, request
+    end
+    request.environment = parsed.head.env
+    return file, request, dir_of(path), parsed
+end
+
+-- The title of the window Schema
+local function schema_title(schema)
+    -- the number of types: the title has the width of the column at the right
+    return string.format("Schema (%d)", #schema.names)
+end
+
+-- The schema in the window Schema, for the file of editor; when it was read,
+-- of its .meta at where, in the status line
+local function show_schema(schema, editor, url, where)
+    schema_state = { schema = schema, editor = editor, path = editor:path(),
+                     dir = dir_of(editor:path()), title = schema_title(schema) }
+    rest_ui:call("set_schema", { rows = gqlschema.rows(schema), title = schema_state.title })
+    rest_ui:call("show_schema", {})
+    local meta = where ~= nil and read_text(where.dir .. "/" .. where.key .. ".meta") or ""
+    local y, mo, d, hm = meta:match("read (%d+)%-(%d+)%-(%d+) (%d+:%d+)")
+    mc.ui.indicator {
+        id = "graphql-schema",
+        area = "editor",
+        -- the indicators have 24 columns at most: the number of types is in the window Schema
+        text = "schema " .. (y ~= nil and (d .. "." .. mo .. " " .. hm) or "?"),
+        priority = 10,
+    }
+end
+
+-- The JSON of an introspection read: kept for its key when it is fresh, from
+-- the server or a file, and named to the language server; the schema, nil
+-- and why
+local function keep_schema(value_text, where, fresh)
+    local roots = jsonparse.parse(value_text)
+    if roots == nil or roots[1] == nil then
+        return nil, "The schema is no JSON"
+    end
+    local schema, why = gqlschema.read(checks.value_of(roots[1]))
+    if schema == nil then
+        return nil, "No schema in the response: " .. why
+    end
+    if fresh then
+        local ok, err = write_atomic(where.dir .. "/" .. where.key .. ".json", value_text)
+        if not ok then
+            return nil, "The schema is not kept: " .. err
+        end
+        write_atomic(where.dir .. "/" .. where.key .. ".meta", table.concat({
+            "read " .. os.date("%Y-%m-%d %H:%M:%S"),
+            "from " .. where.url,
+            "environment " .. (where.env or "-"),
+            "project " .. where.project, "",
+        }, "\n"))
+    end
+    -- the language server of the project reads the schema read last: gqlls from schema.json,
+    -- told to read it again; graphql-lsp by .graphqlrc.yml, once it starts again
+    local current = where.dir .. "/schema.json"
+    if read_text(current) ~= value_text then
+        write_atomic(current, value_text)
+        fresh = true
+    end
+    local config = table.concat({
+        "schema: " .. where.dir .. "/" .. where.key .. ".json",
+        'documents: "' .. where.project .. '/**/*.{graphql,gql}"', "",
+    }, "\n")
+    local config_path = where.dir .. "/.graphqlrc.yml"
+    if read_text(config_path) ~= config then
+        write_atomic(config_path, config)
+        fresh = true
+    end
+    if fresh then
+        local told = lsp:call("notify", { path = where.path, method = "gqlls/reloadSchema",
+                                          params = { schema = current } })
+        if told == nil or told.sent ~= true then
+            lsp:call("restart", { path = where.path })
+        end
+    end
+    return schema
+end
+
+-- Where the schema of the file of editor is kept, the request ready to
+-- go: { dir, key, url, env, project }; nil and why
+local function schema_place(editor, file, request, dir, path)
+    local spec, display = prepare(file, request, dir, path)
+    if spec == nil then
+        return nil, display
+    end
+    local sdir, root, project = schema_dir(path)
+    local salt = sdir ~= nil and private_dir(root) and schema_salt(root) or nil
+    if salt == nil then
+        return nil, "No place for the schema in " .. cache_root()
+    end
+    local env = environment or request.environment
+    local key, url = schema_key(salt, spec, env)
+    if key == nil then
+        return nil, "No key for the schema"
+    end
+    return { dir = sdir, key = key, url = url, env = env, project = project, path = path }
+end
+
+-- Get the schema from the server of the file of editor: asked first, then
+-- sent; the response is read by the end of the request
+local function update_schema(editor, full)
+    if current ~= nil then
+        graphql_message("A request is going: F5 cancels it")
+        return
+    end
+    local file, request, dir = introspection_of(editor, full ~= false)
+    if file == nil then
+        graphql_message(request)
+        return
+    end
+    local path = editor:path()
+    local where, why = schema_place(editor, file, request, dir, path)
+    if where == nil then
+        if why ~= nil then
+            graphql_message(why)
+        end
+        return
+    end
+    if full ~= false then
+        local names = {}
+        for _, h in ipairs(request.headers) do
+            names[#names + 1] = h.name
+        end
+        local r = mc.ui.dialog {
+            title = "Update schema",
+            width = 70,
+            controls = {
+                { type = "label", text = "Address:" },
+                { type = "label", text = "  " .. where.url },
+                { type = "label", text = "Headers: " .. table.concat(names, ", ") },
+                { type = "label", text = "Environment: " .. (where.env or "none") },
+                { type = "label", text = "Kept in: " .. where.dir },
+                { type = "hbox", expand_x = true, controls = {
+                    { type = "spacer", expand_x = true },
+                    { id = "get", type = "button", label = "&Get", default = true },
+                    { id = "file", type = "button", label = "From &file..." },
+                    { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+                } },
+            },
+        }
+        if r == nil or r.button == "cancel" then
+            return
+        end
+        if r.button == "file" then
+            local from = ask_path("Schema from a file", "The JSON of an introspection:",
+                dir .. "/schema.json")
+            if from == nil or from == "" then
+                return
+            end
+            local text = read_text(from)
+            if text == nil then
+                graphql_message("Cannot read " .. from)
+                return
+            end
+            local schema, kerr = keep_schema(text, where, true)
+            if schema == nil then
+                graphql_message(kerr)
+                return
+            end
+            show_schema(schema, editor, where.url, where)
+            return
+        end
+    end
+    local started, err = start(file, request, dir, path)
+    if started == nil then
+        if err ~= nil then
+            graphql_message(err)
+        end
+        return
+    end
+    started.schema = { where = where, editor = editor, full = full ~= false }
+    current = started
+    mc.ui.status("GraphQL: reading the schema of " .. where.url .. "    F5 cancels")
+end
+
+-- The response of an introspection: the schema kept and shown, or the
+-- introspection again without the fields of 2021 when the server refuses them
+schema_response = function(done, result, body)
+    local s = done.schema
+    if result.state ~= "complete" then
+        graphql_message("The schema did not come: "
+            .. (result.error or result.state or "?"))
+        return
+    end
+    if body == nil or (result.status or 0) >= 400 and not (body or ""):find('"errors"', 1, true) then
+        graphql_message(string.format("The schema did not come: HTTP %d", result.status or 0))
+        return
+    end
+    if s.full and (body:find("specifiedByURL", 1, true) or body:find("isRepeatable", 1, true))
+        and body:find('"errors"', 1, true) and not body:find('"__schema"', 1, true) then
+        update_schema(s.editor, false)
+        return
+    end
+    local schema, err = keep_schema(body, s.where, true)
+    if schema == nil then
+        graphql_message(err)
+        return
+    end
+    -- the indicator of the schema tells it, the status line clear
+    mc.ui.status("")
+    show_schema(schema, s.editor, s.where.url, s.where)
 end
 
 -- The values asked for: told to gqlls, then offered in the window of the variables
@@ -2381,6 +2731,187 @@ lsp:on("response", function(args)
     end
 end)
 
+-- The schema kept for the file of editor, shown; asked for when there is none
+local function open_schema(editor)
+    local file, request, dir = introspection_of(editor, true)
+    if file == nil then
+        graphql_message(request)
+        return
+    end
+    local where, why = schema_place(editor, file, request, dir, editor:path())
+    if where == nil then
+        if why ~= nil then
+            graphql_message(why)
+        end
+        return
+    end
+    local text = read_text(where.dir .. "/" .. where.key .. ".json")
+    if text == nil then
+        update_schema(editor)
+        return
+    end
+    local schema, err = keep_schema(text, where, false)
+    if schema == nil then
+        graphql_message(err)
+        return
+    end
+    show_schema(schema, editor, where.url, where)
+end
+
+-- The row of a type in the tree: the root types are at its top
+local function schema_row_of(name)
+    for _, root in pairs(schema_state.schema.roots) do
+        if root == name then
+            return "r:" .. name
+        end
+    end
+    return "t:" .. name
+end
+
+-- What the window Schema asks for
+rest_ui:on("event", function(args)
+    if schema_state == nil then
+        return
+    end
+    if args.what == "schema_insert" then
+        local text = gqlschema.insertion(schema_state.schema, args.id)
+        local editor = schema_state.editor
+        local sel = text ~= nil and editor:selection() or nil
+        if sel == nil or sel.cursor == nil then
+            return
+        end
+        local at = sel.cursor.offset
+        editor:replace(at, at, text)
+        -- the cursor between the braces of a field of fields, else after it
+        local inside = text:find("{  }", 1, true)
+        local line, col = place_of(editor:text() or "", at + (inside and inside + 1 or #text + 1))
+        rest_ui:call("show_file", { path = schema_state.path, line = line, column = col })
+    elseif args.what == "schema_goto" then
+        local name = gqlschema.type_of_row(schema_state.schema, args.id)
+        if name ~= nil then
+            rest_ui:call("schema_type", { id = schema_row_of(name), jump = true })
+        end
+    elseif args.what == "schema_sdl" then
+        local name = gqlschema.type_of_row(schema_state.schema, args.id)
+        local text = name ~= nil and gqlschema.sdl(schema_state.schema, name) or nil
+        if text == nil then
+            return
+        end
+        if sdl_window ~= nil and viewer:call("set_text", { id = sdl_window, text = text }) ~= nil then
+            viewer:call("set_title", { id = sdl_window, title = name })
+            viewer:call("show", { id = sdl_window, focus = false })
+            return
+        end
+        local r = viewer:call("open", { title = name, text = text, place = "bottom", size = 40,
+                                        focus = false })
+        sdl_window = r ~= nil and r.id or nil
+    elseif args.what == "schema_refresh" then
+        update_schema(schema_state.editor)
+    elseif args.what == "schema_type" or args.what == "schema_fragment" or args.what == "schema_query" then
+        -- the type put into the file, by gqlls: its fields, a fragment, a query of it
+        local name = gqlschema.type_of_row(schema_state.schema, args.id)
+        -- the fields marked, all of one type: they and it, wherever the cursor is
+        local fields = {}
+        for _, id in ipairs(args.marked or {}) do
+            local owner, field = id:match("^f:([^.]+)%.(.+)$")
+            if owner ~= nil then
+                name = owner
+                fields[#fields + 1] = field
+            end
+        end
+        local editor = schema_state.editor
+        local text = name ~= nil and editor:text() or nil
+        if text == nil then
+            return
+        end
+        local sel = editor:selection()
+        -- F3 on a field of a root type, or on a row under it: the operation is of that field
+        local root, field
+        if args.what == "schema_query" then
+            root, field = (args.id or ""):match("^[fla]:([^.]+)%.([^.]+)")
+            if root ~= nil and schema_row_of(root) ~= "r:" .. root then
+                root, field = nil, nil
+            end
+        end
+        local mode = ({ schema_type = "fields", schema_fragment = "fragment", schema_query = "query" })[args.what]
+        local r = lsp:call("request", { path = schema_state.path, method = "gqlls/typeEdit", params = {
+            text = text, offset = sel ~= nil and sel.cursor ~= nil and sel.cursor.offset or #text,
+            type = name, mode = mode, fields = #fields > 0 and fields or nil,
+            root = root, field = field,
+        } })
+        type_edit_asked = r ~= nil and r.id ~= 0 and r.id or nil
+        if type_edit_asked == nil then
+            mc.ui.status("GraphQL: no language server of GraphQL for the file")
+        end
+    end
+end)
+
+-- The edits of a type put into the file, as gqlls answers: applied, the last first, the file in front
+lsp:on("response", function(args)
+    if type_edit_asked == nil or args.id ~= type_edit_asked or schema_state == nil then
+        return
+    end
+    type_edit_asked = nil
+    if args.error ~= nil then
+        graphql_message(args.error)
+        return
+    end
+    local roots = jsonparse.parse(args.json or "null")
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    local edits = type(answer) == "table" and type(answer.edits) == "table" and answer.edits or {}
+    local editor = schema_state.editor
+    local first = nil
+    for _, e in ipairs(edits) do
+        if type(e) == "table" and tonumber(e.from) ~= nil then
+            editor:replace(math.tointeger(e.from), math.tointeger(e.to), tostring(e.text))
+            first = math.tointeger(e.from)
+        end
+    end
+    -- the variables of a query made: into the file of variables
+    if type(answer) == "table" and type(answer.variables) == "table"
+        and type(answer.variables.operation) == "string" and type(answer.variables.text) == "string" then
+        local ok, werr = write_vars(schema_state.path, gqlfile.parse(editor:text() or ""),
+            answer.variables.operation, answer.variables.text)
+        if not ok then
+            graphql_message("The variables are not kept: " .. tostring(werr))
+        end
+        followed.key = nil
+    end
+    if first ~= nil then
+        rest_ui:call("schema_unmark", {})
+        local line = place_of(editor:text() or "", first + 1)
+        rest_ui:call("show_file", { path = schema_state.path, line = line })
+    end
+end)
+
+-- The window Schema follows the cursor of the file: gqlls tells the type of the selection there
+mc.on("editor.cursor", function(ev)
+    if schema_state == nil or ev.editor == nil or ev.path ~= schema_state.path then
+        return
+    end
+    local text, sel = ev.editor:text(), ev.editor:selection()
+    if text == nil or sel == nil or sel.cursor == nil then
+        return
+    end
+    local r = lsp:call("request", { path = ev.path, method = "gqlls/typeAt",
+                                    params = { text = text, offset = sel.cursor.offset } })
+    type_at_asked = r ~= nil and r.id ~= 0 and r.id or nil
+end)
+
+lsp:on("response", function(args)
+    if type_at_asked == nil or args.id ~= type_at_asked or schema_state == nil then
+        return
+    end
+    type_at_asked = nil
+    local roots = args.error == nil and jsonparse.parse(args.json or "null") or nil
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    local name = type(answer) == "table" and answer.type or nil
+    if type(name) ~= "string" then
+        return
+    end
+    rest_ui:call("schema_type", { id = schema_row_of(name) })
+end)
+
 ------------------------------------------------------------------------
 -- The menu GraphQL
 
@@ -2388,7 +2919,7 @@ end)
 local function graphql_command_editor(ev)
     local editor = graphql_editor(ev)
     if editor == nil then
-        mc.ui.message("GraphQL", "Not a .graphql or .gql file")
+        graphql_message("Not a .graphql or .gql file")
     end
     return editor
 end
@@ -2402,13 +2933,13 @@ local function edit_variables(editor)
     end
     local parsed, perr = gqlfile.parse(text)
     if parsed == nil then
-        mc.ui.message("GraphQL", string.format("Line %d: %s", perr.line, perr.message))
+        graphql_message(string.format("Line %d: %s", perr.line, perr.message))
         return
     end
     local sel = editor:selection()
     local op, why = gqlfile.at(parsed, sel ~= nil and sel.cursor ~= nil and (sel.cursor.offset + 1) or 1)
     if op == nil then
-        mc.ui.message("GraphQL", why)
+        graphql_message(why)
         return
     end
     local path = editor:path()
@@ -2449,6 +2980,8 @@ rest_ui:on("event", function(args)
         rest_ui:call("variables", { operation = "", text = "", show = true })
         follow_cursor(editor, path)
         fill_variables(editor, path)
+    elseif args.id == "schema" then
+        open_schema(editor)
     end
 end)
 
@@ -2491,6 +3024,33 @@ mc.macro {
     menu = { path = "GraphQL", label = "Environment...", position = 926 },
     action = function(ev)
         choose_environment(ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-schema",
+    area = "editor",
+    description = "Show the schema of the GraphQL server of the file, read when it is not kept yet",
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            open_schema(editor)
+        end
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-update-schema",
+    area = "editor",
+    description = "Read the schema of the GraphQL server of the file again, by its introspection",
+    menu = { path = "GraphQL", label = "Update schema...", position = 925, separator = true },
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            update_schema(editor)
+        end
         return mc.CONSUME
     end,
 }
