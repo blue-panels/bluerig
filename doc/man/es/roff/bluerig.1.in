@@ -61,6 +61,13 @@ Abrir el cliente REST con los archivos \fI\&.http\fP de ese directorio y de sus
 subdirectorios de primer nivel. Necesita los complementos REST client y HTTP.
 
 .TP
+\fI\-L directorio, \-\-graphql=directorio\fP
+Abrir el cliente GraphQL con los archivos \fI\&.graphql\fP y \fI\&.gql\fP de ese
+directorio y de sus subdirectorios de primer nivel. Si no hay ninguno,
+empieza uno nuevo, \fIqueries.graphql\fP\&. Necesita los complementos REST client
+y HTTP.
+
+.TP
 \fI\-G directorio, \-\-git=directorio\fP
 Abrir la ventana Git de ese directorio. Al cerrar la ventana termina
 bluerig. Puede combinar esta opción con una de las siguientes. Si omite

@@ -1100,6 +1100,19 @@ local function def_by_key(parsed, key)
     return nil
 end
 
+-- The variables shown in the window but not in the file yet, kept: they are what is sent
+local function keep_pending(editor)
+    local path = editor:path()
+    if not followed.pending or followed.path ~= path then
+        return
+    end
+    local parsed = gqlfile.parse(editor:text() or "")
+    local op = parsed ~= nil and def_by_key(parsed, followed.key) or nil
+    if op ~= nil and write_vars(path, parsed, op.name or "", followed.shown) then
+        followed.pending = false
+    end
+end
+
 local function send_graphql(editor)
     if followed.unkept and followed.path == editor:path() then
         -- those of the file are older than what the window shows
@@ -1107,14 +1120,7 @@ local function send_graphql(editor)
         return
     end
     local path = editor:path()
-    if followed.pending and followed.path == path then
-        -- what the window shows is what is sent
-        local parsed = gqlfile.parse(editor:text() or "")
-        local op = parsed ~= nil and def_by_key(parsed, followed.key) or nil
-        if op ~= nil and write_vars(path, parsed, op.name or "", followed.shown) then
-            followed.pending = false
-        end
-    end
+    keep_pending(editor)
     local file, request, extra, graphql = graphql_of(editor)
     if file == nil then
         mc.ui.message(TITLE, request)
@@ -1256,6 +1262,8 @@ local function follow_cursor(editor, path)
     ui.select_definition(path, parsed, d)
 end
 
+local NEW_FILE = "# @endpoint http://localhost:4000/graphql\n\nquery Example {\n  __typename\n}\n"
+
 -- A file of GraphQL opened: the collections of its directory at the right
 -- and the response at the bottom, the editor where the request window
 -- would be
@@ -1264,7 +1272,11 @@ mc.on("editor.open", function(ev)
         return
     end
     if not ui.is_open() then
-        rest_ui:call("open", { dir = dir_of(ev.path), request = false })
+        local r = rest_ui:call("open", { dir = dir_of(ev.path), request = false })
+        -- bluerig -L in a directory with no file of queries: the first lines of a new one
+        if r ~= nil and r.graphql and ev.editor ~= nil and ev.editor:text() == "" then
+            ev.editor:replace(0, 0, NEW_FILE)
+        end
     end
     -- and the window of the variables, empty when the cursor is in no operation
     followed.key, followed.def = nil, nil
@@ -2213,6 +2225,17 @@ mc.macro {
     end,
 }
 
+-- The response formatted, raw, its head only, in turn
+local function next_view()
+    if shown == nil then
+        mc.ui.status(TITLE .. ": no response yet")
+        return
+    end
+    view = view % #VIEWS + 1
+    render()
+    mc.ui.status(TITLE .. ": " .. VIEWS[view])
+end
+
 mc.macro {
     id = "response-view",
     area = "editor",
@@ -2224,13 +2247,7 @@ mc.macro {
         if http_editor(ev) == nil and graphql_editor(ev) == nil and ev.key ~= nil then
             return mc.PASS
         end
-        if shown == nil then
-            mc.ui.status(TITLE .. ": no response yet")
-            return mc.CONSUME
-        end
-        view = view % #VIEWS + 1
-        render()
-        mc.ui.status(TITLE .. ": " .. VIEWS[view])
+        next_view()
         return mc.CONSUME
     end,
 }
@@ -3068,7 +3085,7 @@ mc.macro {
     end,
 }
 
--- The commands of the menu HTTP that are of GraphQL too
+-- The commands of the menu HTTP that are of GraphQL too: with bluerig -L that menu is not there
 
 mc.macro {
     id = "graphql-response-view",

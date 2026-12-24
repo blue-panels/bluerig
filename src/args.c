@@ -99,6 +99,7 @@ static char *mc_args__git_reword = NULL;
 /* --query */
 static gboolean mc_args__query = FALSE;
 static char *mc_args__rest_dir = NULL;
+static char *mc_args__graphql_dir = NULL;
 
 static GOptionGroup *main_group;
 
@@ -190,6 +191,17 @@ static const GOptionEntry argument_main_table[] = {
         G_OPTION_ARG_FILENAME,
         &mc_args__rest_dir,
         N_ ("Opens the REST client on the .http files of that directory"),
+        N_ ("<directory>"),
+    },
+
+    // GraphQL: a file of queries of a directory, the windows of the REST client around it
+    {
+        "graphql",
+        'L',
+        G_OPTION_FLAG_IN_MAIN,
+        G_OPTION_ARG_FILENAME,
+        &mc_args__graphql_dir,
+        N_ ("Opens the GraphQL client on the .graphql files of that directory"),
         N_ ("<directory>"),
     },
 
@@ -741,6 +753,86 @@ mc_setup_rest_by_args (GError **mcerror)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+
+/* The first file of queries of GraphQL of @dir by its name, else of a directory in it (@depth 1);
+   NULL when there is none */
+static char *
+mc_graphql_file (const char *dir, int depth)
+{
+    GDir *d = g_dir_open (dir, 0, NULL);
+    GPtrArray *names;
+    const char *name;
+    char *found = NULL;
+    int pass;
+    guint i;
+
+    if (d == NULL)
+        return NULL;
+    names = g_ptr_array_new_with_free_func (g_free);
+    while ((name = g_dir_read_name (d)) != NULL)
+        g_ptr_array_add (names, g_strdup (name));
+    g_dir_close (d);
+    g_ptr_array_sort_values (names, (GCompareFunc) strcmp);
+
+    // the files of the directory itself before those of its directories
+    for (pass = 0; pass <= depth && found == NULL; pass++)
+        for (i = 0; i < names->len && found == NULL; i++)
+        {
+            char *path;
+
+            name = (const char *) g_ptr_array_index (names, i);
+            path = g_build_filename (dir, name, (char *) NULL);
+            if (pass == 1)
+            {
+                if (g_file_test (path, G_FILE_TEST_IS_DIR))
+                    found = mc_graphql_file (path, 0);
+            }
+            else if ((g_str_has_suffix (name, ".graphql") || g_str_has_suffix (name, ".gql"))
+                     && g_file_test (path, G_FILE_TEST_IS_REGULAR))
+                found = g_strdup (path);
+            g_free (path);
+        }
+    g_ptr_array_free (names, TRUE);
+    return found;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* --graphql: a file of queries of the directory, the first one when none is named, a new one when
+   there is none; the windows come with it.  The directory is the startup option "graphql" */
+static gboolean
+mc_setup_graphql_by_args (GError **mcerror)
+{
+    const edit_arg_t *first;
+    char *dir;
+
+    if (mc_args__graphql_dir == NULL)
+        return TRUE;
+    dir = g_canonicalize_filename (mc_args__graphql_dir, NULL);
+    g_free (mc_args__graphql_dir);
+    mc_args__graphql_dir = dir;
+    if (!g_file_test (dir, G_FILE_TEST_IS_DIR))
+    {
+        mc_propagate_error (mcerror, 0, _ ("%s: no such directory\n"), dir);
+        return FALSE;
+    }
+    edit_set_startup_option ("graphql", dir);
+
+    first = mc_args__edit_files != NULL ? (const edit_arg_t *) mc_args__edit_files->data : NULL;
+    if (first != NULL && mc_args__edit_files->next == NULL && first->file_name == NULL)
+    {
+        char *path = mc_graphql_file (dir, 1);
+
+        if (path == NULL)
+            path = g_build_filename (dir, "queries.graphql", (char *) NULL);
+        edit_arg_free ((edit_arg_t *) mc_args__edit_files->data);
+        mc_args__edit_files->data = edit_arg_new (path, 0);
+        g_free (path);
+    }
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
 /*** public functions ****************************************************************************/
 /* --------------------------------------------------------------------------------------------- */
 
@@ -891,6 +983,9 @@ mc_setup_by_args (int argc, char **argv, GError **mcerror)
         return FALSE;
 
     if (!mc_setup_rest_by_args (mcerror))
+        return FALSE;
+
+    if (!mc_setup_graphql_by_args (mcerror))
         return FALSE;
 
     return TRUE;

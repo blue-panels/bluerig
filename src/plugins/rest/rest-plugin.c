@@ -39,7 +39,8 @@
  *    open          make the windows, or show them; the script hears "open" with the directory.
  *                  dir: the directory of the collections, else that of bluerig -R or the
  *                  current one; request false: the collections and the response without the
- *                  window of the request, for a file of GraphQL edited in the editor
+ *                  window of the request, for a file of GraphQL edited in the editor.
+ *                  -> graphql: the editor was started by bluerig -L
  *    mark_lines    path, first, last: the lines of the operation of GraphQL of the cursor marked in
  *                  the gutter of the file, those marked before not; first 0: none, but the
  *                  gutter is there
@@ -874,6 +875,28 @@ static const edit_tree_ops_t rest_tree_ops = {
     .buttonbar = rest_tree_buttonbar,
     .closed = rest_tree_closed,
 };
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The directory of bluerig -L, NULL without it */
+static const char *
+rest_graphql_dir (const rest_t *r)
+{
+    return r->host->startup_option != NULL ? r->host->startup_option (r->host, "graphql") : NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Whether @dir is in the directory of bluerig -L, or is it */
+static gboolean
+rest_in_graphql_dir (const rest_t *r, const char *dir)
+{
+    const char *top = rest_graphql_dir (r);
+    const size_t len = top != NULL ? strlen (top) : 0;
+
+    return top != NULL && strncmp (dir, top, len) == 0
+        && (dir[len] == '\0' || dir[len] == '/' || (len != 0 && top[len - 1] == '/'));
+}
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -2024,14 +2047,21 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
         if (args != NULL && g_variant_lookup (args, "dir", "&s", &dir))
         {
             g_free (r->dir);
-            r->dir = g_strdup (dir);
+            // a file in a directory of that of bluerig -L: the collections are those of the whole
+            r->dir = g_strdup (rest_in_graphql_dir (r, dir) ? rest_graphql_dir (r) : dir);
         }
         if (args != NULL)
             (void) g_variant_lookup (args, "request", "b", &with_request);
         if (!with_request)
             rest_graphql_kinds (r);
         rest_open_windows (r, with_request);
-        return rest_answer_empty ();
+        {
+            GVariantDict dict;
+
+            g_variant_dict_init (&dict, NULL);
+            g_variant_dict_insert (&dict, "graphql", "b", rest_graphql_dir (r) != NULL);
+            return g_variant_dict_end (&dict);
+        }
     }
     if (args != NULL && strcmp (method, "mark_lines") == 0)
         return rest_mark_lines (r, args);

@@ -1386,6 +1386,52 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* bluerig -L on a directory without files of queries: a new one with its first lines, the
+   collections of the directory, no window of a request */
+START_TEST (test_graphql_start)
+{
+    char *path = g_build_filename (top, "queries.graphql", (char *) NULL);
+    edit_arg_t *arg = edit_arg_new (path, 0);
+    int i, y = 0, next = 0;
+
+    edit_set_startup_option ("graphql", top);
+    dlg = edit_dialog_new ();
+    ck_assert (edit_load_file_from_filename (dlg, arg));
+    edit_arg_free (arg);
+    dlg_init (dlg);
+    events_publish_runtime_startup ();
+    idle ();
+    idle ();
+    ck_shown ("# @endpoint http://localhost:4000/graphql");
+    ck_shown ("query Example {");
+    ck_shown ("Collections");
+    ck_shown ("Variables");
+    ck_assert (!shown ("[ Send ]"));
+    // the menus of the mode alone
+    ck_shown ("GraphQL");
+    ck_assert (!shown ("HTTP"));
+    ck_assert (!shown ("Drawing"));
+    ck_assert (!shown ("Format"));
+    ck_assert (!shown ("Plugins"));
+    // its entries by what they are for, a line between
+    key (KEY_F (9));
+    for (i = 0; i < 12 && !shown ("Run operation"); i++)
+        key (i == 0 ? KEY_DOWN : KEY_RIGHT);
+    ck_assert (screen_find ("Copy as cURL", &y, NULL));
+    ck_assert (screen_find ("Response view", &next, NULL));
+    ck_assert_int_eq (next, y + 2);
+    ck_assert (screen_find ("History", &y, NULL));
+    ck_assert (screen_find ("Update schema...", &next, NULL));
+    ck_assert_int_eq (next, y + 2);
+    key (ESC_CHAR);
+    // the lines are in the editor only, till they are saved
+    ck_file_text ("queries.graphql", "");
+    g_free (path);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* F7 in the collections: a new file of GraphQL, in the tree and in the editor; a name taken is
    refused, and the file stays */
 START_TEST (test_graphql_new_collection)
@@ -1469,6 +1515,7 @@ main (void)
     tcase_add_test (tc_core, test_graphql_tree_typed);
     tcase_add_test (tc_core, test_graphql_history);
     tcase_add_test (tc_core, test_offers_left);
+    tcase_add_test (tc_core, test_graphql_start);
     tcase_add_test (tc_core, test_graphql_first_click);
     tcase_add_test (tc_core, test_graphql_new_collection);
 

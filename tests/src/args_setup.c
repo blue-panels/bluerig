@@ -117,6 +117,7 @@ teardown (void)
     MC_PTR_FREE (mc_args__git_show);
     MC_PTR_FREE (mc_args__git_reword);
     MC_PTR_FREE (mc_args__debug_project);
+    MC_PTR_FREE (mc_args__graphql_dir);
     str_uninit_strings ();
 }
 
@@ -340,6 +341,40 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* --graphql: the first file of queries of the directory, else of one in it, else a new one */
+START_TEST (test_graphql)
+{
+    GError *error = NULL;
+
+    mc_args__graphql_dir = g_strdup (".");
+    ck_assert (setup_by (&error, NULL));
+    ck_assert_str_eq (edit_startup_option ("graphql"), dir);
+    ck_file (0, "queries.graphql");
+
+    ck_assert_int_eq (mkdir ("sub", 0700), 0);
+    ck_assert (g_file_set_contents ("sub/s.gql", "", 0, NULL));
+    ck_assert (setup_by (&error, NULL));
+    ck_file (0, "sub/s.gql");
+
+    ck_assert (g_file_set_contents ("z.graphql", "", 0, NULL));
+    ck_assert (g_file_set_contents ("y.gql", "", 0, NULL));
+    ck_assert (setup_by (&error, NULL));
+    ck_file (0, "y.gql");
+
+    // a file named is that one
+    ck_assert (setup_by (&error, "z.graphql", NULL));
+    ck_file (0, "z.graphql");
+
+    g_free (mc_args__graphql_dir);
+    mc_args__graphql_dir = g_strdup ("a.c");
+    ck_assert (!setup_by (&error, NULL));
+    ck_assert_ptr_nonnull (strstr (error->message, "no such directory"));
+    g_clear_error (&error);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* --query: the database by the environment, the file of its queries when none is named */
 START_TEST (test_query)
 {
@@ -421,6 +456,7 @@ main (void)
     tcase_add_test (tc_core, test_files);
     tcase_add_test (tc_core, test_git);
     tcase_add_test (tc_core, test_debug_project);
+    tcase_add_test (tc_core, test_graphql);
     tcase_add_test (tc_core, test_query);
     // ***********************************
 

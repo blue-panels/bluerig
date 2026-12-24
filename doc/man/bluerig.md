@@ -50,6 +50,12 @@ debugger panel. It needs the Project, Build and Debugger plugins.
 : Open the REST client on the *.http* files of that directory and of its
 subdirectories one level down. It needs the REST client and HTTP plugins.
 
+*-L directory, --graphql=directory*
+: Open the GraphQL client on the *.graphql* and *.gql* files of that directory
+and of its subdirectories one level down: the first file, its variables, the
+collections and the response. Without such files it starts a new one,
+*queries.graphql*. It needs the REST client and HTTP plugins.
+
 *-G directory, --git=directory*
 : Open the Git window for that directory. Closing the window ends
 bluerig. One of the options below can follow it. Without *--git* the

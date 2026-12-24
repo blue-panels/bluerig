@@ -50,6 +50,11 @@ hibakereső panelje. A Project, a Build és a Debugger bővítmény kell hozzá.
 : Megnyitja a REST klienst a könyvtár és első szintű alkönyvtárai *.http*
 fájljaival. A REST client és a HTTP bővítmény kell hozzá.
 
+*-L könyvtár, --graphql=könyvtár*
+: Megnyitja a GraphQL klienst a könyvtár és első szintű alkönyvtárai
+*.graphql* és *.gql* fájljaival. Ha nincs ilyen, újat kezd
+*queries.graphql* néven. A REST client és a HTTP bővítmény kell hozzá.
+
 *-G könyvtár, --git=könyvtár*
 : Az adott könyvtár Git ablakának megnyitása. Az ablak bezárása kilép a
 bluerigből. Utána az alábbi kapcsolók egyike állhat. *--git* nélkül a

@@ -59,6 +59,12 @@ Megnyitja a REST klienst a könyvtár és első szintű alkönyvtárai \fI\&.htt
 fájljaival. A REST client és a HTTP bővítmény kell hozzá.
 
 .TP
+\fI\-L könyvtár, \-\-graphql=könyvtár\fP
+Megnyitja a GraphQL klienst a könyvtár és első szintű alkönyvtárai
+\fI\&.graphql\fP és \fI\&.gql\fP fájljaival. Ha nincs ilyen, újat kezd
+\fIqueries.graphql\fP néven. A REST client és a HTTP bővítmény kell hozzá.
+
+.TP
 \fI\-G könyvtár, \-\-git=könyvtár\fP
 Az adott könyvtár Git ablakának megnyitása. Az ablak bezárása kilép a
 bluerigből. Utána az alábbi kapcsolók egyike állhat. \fI\-\-git\fP nélkül a

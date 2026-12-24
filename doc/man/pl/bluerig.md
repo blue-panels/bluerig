@@ -50,6 +50,11 @@ debugera. Potrzebne są wtyczki Project, Build i Debugger.
 : Otwiera klienta REST na plikach *.http* tego katalogu i jego podkatalogów
 pierwszego poziomu. Wymaga wtyczek REST client i HTTP.
 
+*-L katalog, --graphql=katalog*
+: Otwiera klienta GraphQL na plikach *.graphql* i *.gql* tego katalogu i jego
+podkatalogów pierwszego poziomu. Jeśli ich nie ma, zaczyna nowy plik
+*queries.graphql*. Wymaga wtyczek REST client i HTTP.
+
 *-G katalog, --git=katalog*
 : Otwiera okno Git dla tego katalogu. Zamknięcie okna kończy bluerig.
 Po niej może stać jedna z poniższych opcji. Bez *--git* opcja dotyczy

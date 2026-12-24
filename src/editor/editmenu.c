@@ -316,15 +316,20 @@ edit_plugin_menu_free (gpointer data)
 /* --------------------------------------------------------------------------------------------- */
 
 /* bluerig -D is for a project, its build and its debugging, bluerig -Q for the queries of a
-   database: the menus of drawing, of the format of the text and of the plugins are not in the
-   menubar; their scripts keep their keys, and Options keeps Manage plugins */
+   database, bluerig -L for those of GraphQL: the menus of drawing, of the format of the text and of
+   the plugins are not in the menubar, with -L that of the files .http neither; their scripts keep
+   their keys, and Options keeps Manage plugins */
 static gboolean
 edit_menu_off_for_session (const char *menu_name)
 {
     static const char *const session_off[] = { "Drawing", "Format", MC_EP_MENU_PLUGINS, NULL };
 
-    return menu_name != NULL
-        && (edit_startup_option ("debug") != NULL || edit_startup_option ("query") != NULL)
+    if (menu_name == NULL)
+        return FALSE;
+    if (edit_startup_option ("graphql") != NULL && strcmp (menu_name, "HTTP") == 0)
+        return TRUE;
+    return (edit_startup_option ("debug") != NULL || edit_startup_option ("query") != NULL
+            || edit_startup_option ("graphql") != NULL)
         && g_strv_contains (session_off, menu_name);
 }
 
@@ -597,6 +602,26 @@ create_plugins_menu (void)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* bluerig -L: the entries that go by the tags alone, which know nothing of GraphQL, and to the
+   prototype of a function of C are not in the menus; those that ask the language server first are,
+   and every key works as before */
+static gboolean
+edit_menu_entry_off_for_session (const mc_editor_plugin_t *plugin, int action_index)
+{
+    static const char *const ctags_off[] = { "Find declaration", "Class/struct members",
+                                             "Search symbol",    "Symbols in current file",
+                                             "Complete symbol",  NULL };
+    static const char *const lsp_off[] = { "Declaration", NULL };
+    const char *action = plugin->actions[action_index].label;
+
+    if (edit_startup_option ("graphql") == NULL || action == NULL)
+        return FALSE;
+    return (g_strcmp0 (plugin->name, "ctags") == 0 && g_strv_contains (ctags_off, action))
+        || (g_strcmp0 (plugin->name, "lsp") == 0 && g_strv_contains (lsp_off, action));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* Collect cmd_menu_entries from all plugins that target @menu_name.
  * Returns a GList<menu_entry_t*> or NULL if no entries matched. */
 static GList *
@@ -642,6 +667,8 @@ create_plugin_menu_entries (const char *menu_name)
                Also require it to be a valid index into plugin->actions. */
             if (e->action_index < 0 || e->action_index >= MC_EDITOR_PLUGIN_ACTIONS_MAX
                 || e->action_index >= plugin->action_count)
+                continue;
+            if (edit_menu_entry_off_for_session (plugin, e->action_index))
                 continue;
 
             cmd = MC_EDITOR_PLUGIN_ACTION_BASE + (long) plugin_idx * MC_EDITOR_PLUGIN_ACTIONS_MAX
@@ -757,7 +784,8 @@ edit_init_menu (WMenuBar *menubar)
        query; its keys stay */
     if (edit_startup_option ("query") == NULL)
     {
-        navigate_entries = create_plugin_menu_entries (MC_EP_MENU_NAVIGATE);
+        navigate_entries =
+            edit_menu_trim_separators (create_plugin_menu_entries (MC_EP_MENU_NAVIGATE));
         navigate_entries = append_runtime_menu_entries (navigate_entries, "Navigate");
     }
     if (navigate_entries != NULL)
