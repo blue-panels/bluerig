@@ -1,0 +1,112 @@
+# GraphQL syntax highlighting
+#
+# Reference: https://spec.graphql.org/October2021/
+#
+# The executable words (query, mutation, fragment ...) and those of the
+# schema language (type, input, enum ...), the names of types, $variables,
+# @directives, strings and block strings, numbers.  The lines of the client
+# of bluerig, "# @name" and the blocks "# @pre {%" ... "# %}", are
+# comments for GraphQL.
+#
+# The names of types, the variables and the lines of the client have tokens
+# of GraphQL of their own, as TextMate names them, so that a skin colors
+# them apart from the other languages; one that does not gives them the
+# colors of entity.name, variable.other and meta.preprocessor.
+
+wholechars abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_
+
+context default
+    #=========================
+    # Operations and fragments
+    keyword whole query STORAGE_TYPE_FUNCTION
+    keyword whole mutation STORAGE_TYPE_FUNCTION
+    keyword whole subscription STORAGE_TYPE_FUNCTION
+    keyword whole fragment STORAGE_TYPE_FUNCTION
+    keyword whole on KEYWORD_OTHER
+
+    #=========================
+    # The schema language
+    keyword whole schema STORAGE_TYPE_CLASS
+    keyword whole scalar STORAGE_TYPE_CLASS
+    keyword whole type STORAGE_TYPE_CLASS
+    keyword whole interface STORAGE_TYPE_CLASS
+    keyword whole union STORAGE_TYPE_CLASS
+    keyword whole enum STORAGE_TYPE_CLASS
+    keyword whole input STORAGE_TYPE_CLASS
+    keyword whole directive STORAGE_TYPE_CLASS
+    keyword whole extend STORAGE_MODIFIER
+    keyword whole implements STORAGE_MODIFIER
+    keyword whole repeatable STORAGE_MODIFIER
+
+    #=========================
+    # Types: the built-in scalars, and a name of a capital and a small letter
+    # first, OrderStatus; one of capitals alone, PAID, is a value of an enum
+    keyword whole ID ENTITY_NAME_TYPE_GRAPHQL
+    keyword whole \{ABCDEFGHIJKLMNOPQRSTUVWXYZ\}\{abcdefghijklmnopqrstuvwxyz\}\[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\] ENTITY_NAME_TYPE_GRAPHQL
+    keyword whole __typename SUPPORT_FUNCTION
+    keyword whole __schema SUPPORT_FUNCTION
+    keyword whole __type SUPPORT_FUNCTION
+
+    #=========================
+    # Constants
+    keyword whole true CONSTANT_LANGUAGE
+    keyword whole false CONSTANT_LANGUAGE
+    keyword whole null CONSTANT_LANGUAGE
+
+    #=========================
+    # Numbers, the longest form first: the first that fits is taken
+    keyword whole \[-\]\{0123456789\}\[0123456789\]\.\{0123456789\}\[0123456789\]\{eE\}\{\-\+\}\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+    keyword whole \[-\]\{0123456789\}\[0123456789\]\.\{0123456789\}\[0123456789\]\{eE\}\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+    keyword whole \[-\]\{0123456789\}\[0123456789\]\{eE\}\{\-\+\}\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+    keyword whole \[-\]\{0123456789\}\[0123456789\]\{eE\}\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+    keyword whole \[-\]\{0123456789\}\[0123456789\]\.\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+    keyword whole \[-\]\{0123456789\}\[0123456789\] CONSTANT_NUMERIC
+
+    #=========================
+    # Variables and directives
+    keyword wholeright $+ VARIABLE_OTHER_GRAPHQL
+    keyword wholeright @+ STORAGE_TYPE_ANNOTATION
+
+    #=========================
+    # Operators and separators
+    keyword ... KEYWORD_OPERATOR
+    keyword ! KEYWORD_OPERATOR
+    keyword = KEYWORD_OPERATOR
+    keyword | KEYWORD_OPERATOR
+    keyword & KEYWORD_OPERATOR
+    keyword { PUNCTUATION_SECTION
+    keyword } PUNCTUATION_SECTION
+    keyword ( PUNCTUATION_SECTION
+    keyword ) PUNCTUATION_SECTION
+    keyword [ PUNCTUATION_SECTION
+    keyword ] PUNCTUATION_SECTION
+    keyword : PUNCTUATION_SEPARATOR
+    keyword , PUNCTUATION_SEPARATOR
+
+# The blocks of the client: their lines are comments for GraphQL
+context linestart #\s@pre\s{% linestart #\s%} META_PREPROCESSOR_GRAPHQL
+context linestart #\s@post\s{% linestart #\s%} META_PREPROCESSOR_GRAPHQL
+
+# The other lines of the client: # @endpoint, # @header ...
+context linestart #\s@ \n META_PREPROCESSOR_GRAPHQL
+
+context # \n COMMENT_LINE
+    spellcheck
+    keyword whole BUG KEYWORD_OTHER_TODO
+    keyword whole FIXME KEYWORD_OTHER_TODO
+    keyword whole TODO KEYWORD_OTHER_TODO
+    keyword whole XXX KEYWORD_OTHER_TODO
+
+# A block string, a description of the schema language above all
+context """ """ STRING_QUOTED_DOUBLE
+    spellcheck
+    keyword \\""" CONSTANT_CHARACTER_ESCAPE
+
+context oneline " " STRING_QUOTED_DOUBLE
+    spellcheck
+    keyword \\" CONSTANT_CHARACTER_ESCAPE
+    keyword \\\\ CONSTANT_CHARACTER_ESCAPE
+    keyword \\/ CONSTANT_CHARACTER_ESCAPE
+    keyword \\\{bfnrt\} CONSTANT_CHARACTER_ESCAPE
+    keyword \\u\{0123456789abcdefABCDEF\}\{0123456789abcdefABCDEF\}\{0123456789abcdefABCDEF\}\{0123456789abcdefABCDEF\} CONSTANT_CHARACTER_ESCAPE
+    keyword \\u{\[0123456789abcdefABCDEF\]} CONSTANT_CHARACTER_ESCAPE
