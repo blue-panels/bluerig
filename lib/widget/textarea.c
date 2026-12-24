@@ -564,7 +564,7 @@ textarea_draw (WTextArea *area)
     int i;
 
     focused = widget_get_state (w, WST_FOCUSED);
-    tty_setcolor (focused ? CORE_INPUT_COLOR : CORE_INPUT_UNCHANGED_COLOR);
+    tty_setcolor (focused ? CORE_TEXTAREA_COLOR : CORE_TEXTAREA_UNCHANGED_COLOR);
 
     // an empty field: what it is for, dim, a line of the placeholder a row
     if (area->placeholder != NULL && area->lines->len == 1
@@ -574,7 +574,7 @@ textarea_draw (WTextArea *area)
 
         for (i = 0; i < w->rect.lines; i++)
             tty_draw_hline (w->rect.y + i, w->rect.x, ' ', w->rect.cols);
-        tty_setcolor (CORE_INPUT_UNCHANGED_COLOR);
+        tty_setcolor (CORE_TEXTAREA_HINT_COLOR);
         for (i = 0; i < w->rect.lines && p != NULL; i++)
         {
             const char *end = strchr (p, '\n');
@@ -626,10 +626,10 @@ textarea_draw (WTextArea *area)
                     part = g_strndup (
                         line + textarea_offset (line, start),
                         (gsize) (textarea_offset (line, end) - textarea_offset (line, start)));
-                    tty_setcolor (input_colors[WINPUTC_MARK]);
+                    tty_setcolor (CORE_TEXTAREA_MARK_COLOR);
                     widget_gotoyx (w, i, start - area->left);
                     tty_print_string (part);
-                    tty_setcolor (focused ? CORE_INPUT_COLOR : CORE_INPUT_UNCHANGED_COLOR);
+                    tty_setcolor (focused ? CORE_TEXTAREA_COLOR : CORE_TEXTAREA_UNCHANGED_COLOR);
                     g_free (part);
                 }
             }

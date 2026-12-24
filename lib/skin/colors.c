@@ -244,6 +244,15 @@ mc_skin_color_set_default_for_terminal (mc_skin_t *mc_skin)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The color of a key, @color when the skin does not name it */
+static int
+mc_skin_color_or (const gchar *group, const gchar *name, int color)
+{
+    return mc_skin_color_is_set (group, name) ? mc_skin_color_get (group, name) : color;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 mc_skin_color_cache_init (void)
 {
@@ -292,6 +301,13 @@ mc_skin_color_cache_init (void)
     CORE_INPUT_HISTORY_COLOR = mc_skin_color_get ("core", "inputhistory");
     CORE_INPUT_MARK_COLOR = mc_skin_color_get ("core", "inputmark");
     CORE_INPUT_UNCHANGED_COLOR = mc_skin_color_get ("core", "inputunchanged");
+    // a field of several lines looks as one of a single line does, unless the skin tells
+    CORE_TEXTAREA_COLOR = mc_skin_color_or ("core", "textarea", CORE_INPUT_COLOR);
+    CORE_TEXTAREA_UNCHANGED_COLOR =
+        mc_skin_color_or ("core", "textareaunchanged", CORE_INPUT_UNCHANGED_COLOR);
+    CORE_TEXTAREA_MARK_COLOR = mc_skin_color_or ("core", "textareamark", CORE_INPUT_MARK_COLOR);
+    CORE_TEXTAREA_HINT_COLOR =
+        mc_skin_color_or ("core", "textareahint", CORE_INPUT_UNCHANGED_COLOR);
 
     HELP_NORMAL_COLOR = mc_skin_color_get ("help", "_default_");
     HELP_ITALIC_COLOR = mc_skin_color_get ("help", "helpitalic");
