@@ -74,6 +74,7 @@ local feed = gqllive.feed()  -- the events in that window
 local live_errors = nil  -- the subscription whose errors are in their window
 local window = nil    -- the id of the window of the viewer with the response
 local errors_window = nil  -- the id of the window of the errors of a response of GraphQL
+local editors = {}    -- the windows of the files of GraphQL, by path; one closed has no info ()
 local listed = {}     -- the errors of that window, by its lines from 1: { path, line, column }
 local sdl_window = nil  -- the window of the viewer with the SDL of a type
 local report = nil    -- the id of the window of the report of a run
@@ -90,6 +91,7 @@ local history_file = nil
 local history_shown = {}
 local trust_file = nil  -- the hooks trusted: their hash and directory
 local loaded_hooks = {} -- the hooks loaded, by the hash of their file
+local extract_asked, rename_asked = nil, nil  -- what gqlls has been asked for, below
 
 ------------------------------------------------------------------------
 
@@ -1346,6 +1348,7 @@ mc.on("editor.open", function(ev)
     if not is_graphql_file(ev.path) then
         return
     end
+    editors[ev.path] = ev.editor
     if not ui.is_open() then
         local r = rest_ui:call("open", { dir = dir_of(ev.path), request = false })
         -- bluerig -L in a directory with no file of queries: the first lines of a new one
@@ -3173,7 +3176,7 @@ mc.macro {
     id = "graphql-run",
     area = "editor",
     description = "Send the GraphQL operation under the cursor, or the one selected",
-    menu = { path = "GraphQL", label = "Run operation", position = 920 },
+    menu = { path = "GraphQL", label = "Run operation", position = 917 },
     action = function(ev)
         local editor = graphql_command_editor(ev)
         if editor == nil then
@@ -3198,6 +3201,205 @@ mc.macro {
         local editor = graphql_command_editor(ev)
         if editor ~= nil then
             edit_variables(editor)
+        end
+        return mc.CONSUME
+    end,
+}
+
+-- The file being laid out by gqlls: { id, editor, path, revision, text, offset }
+local format_asked = nil
+
+-- The bytes of text up to offset that laying out does not touch: all but the
+-- blanks and the commas
+local function solid(text)
+    return (text:gsub("[%s,]+", ""))
+end
+
+-- The offset in new of what stood at offset of old: after as many of those bytes
+local function same_place(old, offset, new)
+    local left = #solid(old:sub(1, offset))
+    if left == 0 then
+        return 0
+    end
+    for pos in new:gmatch("()[^%s,]") do
+        left = left - 1
+        if left == 0 then
+            -- on the first byte of a word, not after the last of the one before
+            local at = old:sub(offset, offset):match("[%s,]") and new:match("^[%s,]*()", pos + 1) or pos + 1
+            return at - 1
+        end
+    end
+    return #new
+end
+
+-- The edits of an answer of gqlls to a text, for editor:edit; the text with
+-- them; the answer
+local function edits_of(json, text)
+    local roots = jsonparse.parse(json or "null")
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    local changes = {}
+    for _, e in ipairs(type(answer) == "table" and type(answer.edits) == "table" and answer.edits or {}) do
+        local from, to = math.tointeger(e.from), math.tointeger(e.to)
+        changes[#changes + 1] = { from = from, to = to, text = e.text }
+        text = text:sub(1, from) .. e.text .. text:sub(to + 1)
+    end
+    return changes, text, answer
+end
+
+-- The operations and the fragments of the file laid out by gqlls: one step to
+-- undo, the cursor on the word it was on
+local function format_file(editor)
+    local path, text, info = editor:path(), editor:text(), editor:info()
+    local sel = editor:selection()
+    if text == nil or info == nil then
+        return
+    end
+    local r = lsp:call("request", { path = path, method = "gqlls/format", params = { text = text } })
+    format_asked = r ~= nil and r.id ~= 0 and {
+        id = r.id, editor = editor, revision = info.revision, text = text,
+        offset = sel ~= nil and sel.cursor ~= nil and sel.cursor.offset or 0,
+    } or nil
+    if format_asked == nil then
+        graphql_message("The language server gqlls does not run")
+    end
+end
+
+lsp:on("response", function(args)
+    local asked = format_asked
+    if asked == nil or args.id ~= asked.id then
+        return
+    end
+    format_asked = nil
+    if args.error ~= nil then
+        graphql_message(args.error)
+        return
+    end
+    local changes, new = edits_of(args.json, asked.text)
+    if #changes == 0 then
+        mc.ui.status("GraphQL: nothing to lay out")
+        return
+    end
+    local done, err = asked.editor:edit {
+        revision = asked.revision, changes = changes,
+        cursor = { offset = same_place(asked.text, asked.offset, new) },
+    }
+    if done == nil and err ~= "stale_revision" then
+        graphql_message("The file is not laid out: " .. tostring(err))
+    end
+end)
+
+mc.macro {
+    id = "graphql-format",
+    area = "editor",
+    key = "alt-p",
+    priority = 60,
+    description = "Lay out the operations and the fragments of the GraphQL file",
+    menu = { path = "GraphQL", label = "Format", position = 918 },
+    action = function(ev)
+        -- the same key lays out a paragraph of any other text
+        if ev.key ~= nil and graphql_editor(ev) == nil then
+            return mc.PASS
+        end
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            format_file(editor)
+        end
+        return mc.CONSUME
+    end,
+}
+
+-- extract_asked: the operation whose values are being made variables: { id,
+-- editor, path, revision, text, offset }
+
+-- The values written in the operation of the cursor, or those selected, made
+-- its variables by gqlls
+local function extract_values(editor)
+    local path, info = editor:path(), editor:info()
+    if followed.unkept and followed.path == path then
+        graphql_message("The variables are no JSON object: put them right first")
+        return
+    end
+    local op, op_text, parsed, text = chosen_operation(editor)
+    local sel = editor:selection()
+    local range = nil
+    if sel ~= nil and sel.kind == "linear" and sel.ranges ~= nil and sel.ranges[1] ~= nil then
+        -- a value selected is no operation: that around it
+        range = { from = sel.ranges[1].from, to = sel.ranges[1].to }
+        text = editor:text()
+        parsed, op_text = gqlfile.parse(text or "")
+        op = parsed ~= nil and gqlfile.at(parsed, range.from + 1) or nil
+        op_text = op == nil and "Select values of one operation" or op_text
+    end
+    if op == nil or info == nil then
+        graphql_message(op_text or "No operation there")
+        return
+    end
+    -- those of the window, where it may have some not in the file yet
+    local key = def_key(parsed, op)
+    local variables = followed.path == path and followed.key == key and followed.shown
+        or variables_of(path, op) or ""
+    local offset = sel ~= nil and sel.cursor ~= nil and sel.cursor.offset or 0
+    local r = lsp:call("request", { path = path, method = "gqlls/extract", params = {
+        text = text, offset = op.s - 1, range = range, variables = variables,
+    } })
+    extract_asked = r ~= nil and r.id ~= 0 and {
+        id = r.id, editor = editor, path = path, revision = info.revision, text = text, offset = offset,
+    } or nil
+    if extract_asked == nil then
+        graphql_message("The language server gqlls does not run")
+    end
+end
+
+lsp:on("response", function(args)
+    local asked = extract_asked
+    if asked == nil or args.id ~= asked.id then
+        return
+    end
+    extract_asked = nil
+    if args.error ~= nil then
+        graphql_message(args.error)
+        return
+    end
+    local changes, new, answer = edits_of(args.json, asked.text)
+    local made = type(answer) == "table" and answer.variables or nil
+    if #changes == 0 or type(made) ~= "table" then
+        return
+    end
+    -- the values first: they leave the text
+    local ok, werr = write_vars(asked.path, gqlfile.parse(new), made.operation, made.text)
+    if not ok then
+        graphql_message("The variables are not kept, the file is as it was: " .. tostring(werr))
+        return
+    end
+    -- the cursor goes along with what is before it; in a value, to the end of its variable
+    local offset = asked.offset
+    for _, c in ipairs(changes) do
+        if c.to <= asked.offset then
+            offset = offset + #c.text - (c.to - c.from)
+        elseif c.from < asked.offset then
+            offset = offset - (asked.offset - c.from) + #c.text
+        end
+    end
+    local done, err = asked.editor:edit {
+        revision = asked.revision, changes = changes, cursor = { offset = offset },
+    }
+    if done == nil and err ~= "stale_revision" then
+        graphql_message("The file is not changed: " .. tostring(err))
+    end
+    -- the window reads them again
+    followed.key = nil
+    follow_cursor(asked.editor, asked.path)
+end)
+
+mc.macro {
+    id = "graphql-extract",
+    area = "editor",
+    description = "Make variables of the values written in the GraphQL operation, or of those selected",
+    menu = { path = "GraphQL", label = "Values to variables", position = 919 },
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            extract_values(editor)
         end
         return mc.CONSUME
     end,
@@ -3301,6 +3503,253 @@ mc.macro {
             rest_ui:call("open", { dir = dir_of(path), request = false })
         end
         ui.new_collection()
+        return mc.CONSUME
+    end,
+}
+
+-- rename_asked: what is being renamed: { id, editor, path, revision, text, offset,
+-- variables, new }; new nil: gqlls was asked what is there
+
+-- gqlls asked for what is at the cursor, and with a name for the edits
+local function ask_rename(asked)
+    local r = lsp:call("request", { path = asked.path, method = "gqlls/rename", params = {
+        uri = uri_of(asked.path), text = asked.text, offset = asked.offset, newName = asked.new,
+        variables = asked.variables,
+    } })
+    asked.id = r ~= nil and r.id ~= 0 and r.id or nil
+    rename_asked = asked.id ~= nil and asked or nil
+    if rename_asked == nil then
+        graphql_message("The language server gqlls does not run")
+    end
+end
+
+local function rename_name(editor)
+    local path, info, text = editor:path(), editor:info(), editor:text()
+    local sel = editor:selection()
+    if info == nil or text == nil or sel == nil or sel.cursor == nil then
+        return
+    end
+    if followed.unkept and followed.path == path then
+        graphql_message("The variables are no JSON object: put them right first")
+        return
+    end
+    local parsed = gqlfile.parse(text)
+    local op = parsed ~= nil and gqlfile.at(parsed, sel.cursor.offset + 1) or nil
+    local variables = op ~= nil and (followed.path == path and followed.key == def_key(parsed, op)
+        and followed.shown or variables_of(path, op)) or ""
+    ask_rename { editor = editor, path = path, revision = info.revision, text = text,
+                 offset = sel.cursor.offset, variables = variables, modified = info.modified }
+end
+
+-- The text with the edits of a file of the answer; nil when it is not the text
+-- gqlls has seen
+local function renamed_text(text, edits, old)
+    for _, e in ipairs(edits) do
+        local from, to = math.tointeger(e.from), math.tointeger(e.to)
+        if text:sub(from + 1, to) ~= old then
+            return nil
+        end
+        text = text:sub(1, from) .. e.text .. text:sub(to + 1)
+    end
+    return text
+end
+
+-- The variables of <file>.var after a rename, as a text; nil when they stay as
+-- they are; false and why when they cannot be
+local function renamed_vars(asked, answer, new_text)
+    if answer.kind == "fragment" then
+        return nil
+    end
+    local entries, err = read_vars(asked.path)
+    if entries == nil then
+        return false, var_path(asked.path) .. ": " .. err
+    end
+    if answer.kind == "variable" then
+        if answer.variables == nil or answer.variables == asked.variables then
+            return nil
+        end
+        gqlfile.var_set(entries, answer.operation, answer.variables)
+    else
+        local old, new = answer.name, asked.new:match("^%s*(.-)%s*$")
+        if entries.values[old] == nil then
+            return nil
+        elseif entries.values[new] ~= nil then
+            return false, string.format("%s has variables of %s already",
+                var_path(asked.path):match("[^/]*$"), new)
+        end
+        gqlfile.var_set(entries, new, entries.values[old])
+        gqlfile.var_set(entries, old, nil)
+    end
+    return gqlfile.var_format(entries, operation_names(gqlfile.parse(new_text)))
+end
+
+-- The name given in all the files, or in none: what may fail is looked at
+-- before the first is written
+local function apply_rename(asked, answer)
+    local info = asked.editor:info()
+    if info == nil or info.revision ~= asked.revision then
+        return "The file has changed meanwhile"
+    end
+    local own, new_text = nil, asked.text
+    local others = {}
+    for _, f in ipairs(answer.files) do
+        local name = f.path:match("[^/]*$")
+        if f.path == asked.path then
+            own = f.edits
+            new_text = renamed_text(asked.text, f.edits, answer.name)
+        else
+            local editor = f.open and editors[f.path] or nil
+            local i = editor ~= nil and editor:info() or nil
+            if f.open and i == nil then
+                return name .. " is open in the editor: close it first"
+            elseif i ~= nil and i.modified then
+                return name .. " has changes not saved: save it first"
+            end
+            local text = i ~= nil and editor:text() or read_text(f.path)
+            local new = text ~= nil and renamed_text(text, f.edits, answer.name) or nil
+            if new == nil then
+                return name .. " has changed meanwhile"
+            end
+            others[#others + 1] = { path = f.path, name = name, edits = f.edits, editor = i ~= nil and editor or nil,
+                                    revision = i ~= nil and i.revision or nil, text = text, new = new }
+        end
+    end
+    if own == nil or new_text == nil then
+        return "The file has changed meanwhile"
+    end
+    local vars, verr = renamed_vars(asked, answer, new_text)
+    if vars == false then
+        return verr
+    end
+
+    -- the files first: a disk that is full, or a file that may not be written, stops it all
+    local written = {}
+    for _, o in ipairs(others) do
+        if o.editor == nil then
+            local ok, werr = write_file(o.path, o.new)
+            if not ok then
+                write_file(o.path, o.text)
+                for _, w in ipairs(written) do
+                    write_file(w.path, w.text)
+                end
+                return "Cannot write " .. o.name .. ": " .. tostring(werr)
+            end
+            written[#written + 1] = o
+        end
+    end
+    if vars ~= nil then
+        local ok, werr = write_file(var_path(asked.path), vars)
+        if not ok then
+            for _, w in ipairs(written) do
+                write_file(w.path, w.text)
+            end
+            return "The variables are not kept: " .. tostring(werr)
+        end
+    end
+    local function edit(editor, revision, edits, offset)
+        local changes = {}
+        for i, e in ipairs(edits) do
+            local from, to = math.tointeger(e.from), math.tointeger(e.to)
+            changes[i] = { from = from, to = to, text = e.text }
+            if to <= offset then
+                offset = offset + #e.text - (to - from)
+            elseif from < offset then
+                offset = from + math.min(offset - from, #e.text)
+            end
+        end
+        return editor:edit { revision = revision, changes = changes, cursor = { offset = offset } }
+    end
+    for _, o in ipairs(others) do
+        if o.editor ~= nil then
+            local sel = o.editor:selection()
+            if edit(o.editor, o.revision, o.edits, sel ~= nil and sel.cursor ~= nil and sel.cursor.offset or 0) then
+                o.editor:save()
+            end
+        end
+    end
+    edit(asked.editor, asked.revision, own, asked.offset)
+    -- those written past the editor: gqlls looks at them again
+    if #written > 0 then
+        local changed = {}
+        for i, w in ipairs(written) do
+            changed[i] = { uri = uri_of(w.path), type = 2 }
+        end
+        lsp:call("notify", { path = asked.path, method = "workspace/didChangeWatchedFiles",
+                             params = { changes = changed } })
+    end
+    -- the others, and the variables, have the new name on the disk already: so does this one, when
+    -- it had nothing else to save
+    if (#others > 0 or vars ~= nil) and not asked.modified then
+        asked.editor:save()
+    end
+    followed.key = nil
+    follow_cursor(asked.editor, asked.path)
+    ui.reload()
+    mc.ui.status(string.format("GraphQL: %s is %s%s", answer.name, asked.new,
+        #others > 0 and string.format(", in %d files", #others + 1) or ""))
+    return nil
+end
+
+lsp:on("response", function(args)
+    local asked = rename_asked
+    if asked == nil or args.id ~= asked.id then
+        return
+    end
+    rename_asked = nil
+    if args.error ~= nil then
+        graphql_message(args.error)
+        if asked.new == nil then
+            return
+        end
+    end
+    local roots = args.error == nil and jsonparse.parse(args.json or "null") or nil
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    if asked.new ~= nil and type(answer) == "table" then
+        if type(answer.files) ~= "table" or #answer.files == 0 then
+            return
+        end
+        local err = apply_rename(asked, answer)
+        if err ~= nil then
+            graphql_message(err .. ": nothing is renamed")
+        end
+        return
+    end
+    -- the name asked for; one that was refused is there to be put right
+    if asked.new == nil and type(answer) ~= "table" then
+        return
+    end
+    local kind, name = asked.kind or answer.kind, asked.new or answer.name
+    local r = mc.ui.dialog {
+        title = "Rename",
+        width = 60,
+        controls = {
+            { type = "label", text = string.format("The new name of the %s %s:", kind,
+                asked.name or name) },
+            { id = "name", type = "input", value = name, expand_x = true },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "ok", type = "button", label = "&OK", default = true },
+                { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+            } },
+        },
+    }
+    if r == nil or r.button ~= "ok" or r.values.name == "" then
+        return
+    end
+    asked.kind, asked.name, asked.new = kind, asked.name or name, r.values.name
+    ask_rename(asked)
+end)
+
+mc.macro {
+    id = "graphql-rename",
+    area = "editor",
+    description = "Rename the GraphQL fragment, variable or operation under the cursor, where it is used too",
+    menu = { path = "GraphQL", label = "Rename...", position = 920 },
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            rename_name(editor)
+        end
         return mc.CONSUME
     end,
 }

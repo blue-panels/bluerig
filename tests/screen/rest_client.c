@@ -1661,6 +1661,175 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* GraphQL > Format: the edits of gqlls in one step, the cursor on the word it was on; a file
+   changed meanwhile is left alone */
+START_TEST (test_graphql_format)
+{
+    const char *error = NULL;
+    int y, x;
+
+    graphql_action ("f.graphql", "query  Q{a{b,\nccc}}\nquery R { d }\n",
+                    "rest:graphql-collections");
+    key (KEY_DOWN);
+    key (KEY_RIGHT);
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-format", &error));
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/format");
+    lsp_answer ("{\"edits\": [{\"from\": 0, \"to\": 19, \"text\": "
+                "\"query Q {\\n  a {\\n    b\\n    ccc\\n  }\\n}\"}]}",
+                FALSE);
+    ck_shown ("     4      ccc");
+    ck_shown ("     7  query R { d }");
+    // on the second c, as it was
+    ck_shown (" 5     4/8 ");
+    // one step back
+    ck_assert (screen_find ("Edit", &y, &x));
+    click (y, x + 1);
+    ck_assert (screen_find ("Undo", &y, &x));
+    click (y, x + 1);
+    ck_shown ("query  Q{a{b,");
+
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-format", &error));
+    idle ();
+    key ('z');
+    lsp_answer ("{\"edits\": [{\"from\": 0, \"to\": 19, \"text\": \"gone\"}]}", FALSE);
+    ck_assert (!shown ("gone"));
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* GraphQL > Values to variables: the edits of gqlls in the file, the values in its file of
+   variables at once; those of the operation, or the one selected */
+START_TEST (test_graphql_extract)
+{
+    const char *error = NULL;
+    int i;
+
+    graphql_action ("e.graphql", "query Q { a(n: 5) }\nquery R { b(m: 7) }\n",
+                    "rest:graphql-collections");
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-extract", &error));
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/extract");
+    ck_assert_ptr_null (strstr (lsp_params, "'range':"));
+    lsp_answer ("{\"edits\": [{\"from\": 15, \"to\": 16, \"text\": \"$n\"}, "
+                "{\"from\": 7, \"to\": 7, \"text\": \"($n: Int)\"}], "
+                "\"variables\": {\"operation\": \"Q\", \"text\": \"{ \\\"n\\\": 5 }\"}}",
+                FALSE);
+    ck_shown ("query Q($n: Int) { a(n: $n) }");
+    ck_file_text ("e.graphql.var", "{\n  \"Q\": { \"n\": 5 }\n}\n");
+
+    // the 7 of the next, marked: a value is no operation, it is of that around it
+    key (KEY_DOWN);
+    key (KEY_HOME);
+    for (i = 0; i < 15; i++)
+        key (KEY_RIGHT);
+    key (KEY_F (3));
+    key (KEY_RIGHT);
+    key (KEY_F (3));
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-extract", &error));
+    idle ();
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'from': <int64 45>"));
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'to': <int64 46>"));
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* GraphQL > Rename: what is there asked of gqlls, then the name of the user; the file of the
+   cursor, one of the disk and the file of variables changed together, or none of them when a file
+   open beside has something to save */
+START_TEST (test_graphql_rename)
+{
+    static const char named[] = "{\"kind\": \"fragment\", \"name\": \"F\"}";
+    const char *error = NULL;
+    edit_arg_t *arg;
+    char *path, *beside, *text;
+
+    put ("z.graphql", "fragment F on T { a }\n");
+    graphql_action ("n.graphql", "query Q($x: Int) { a { ...F } }\n", "rest:graphql-collections");
+    put ("n.graphql.var", "{\n  \"Q\": { \"x\": 1 }\n}\n");
+    path = g_build_filename (top, "n.graphql", (char *) NULL);
+    beside = g_build_filename (top, "z.graphql", (char *) NULL);
+
+    // a fragment: this file and the other, both on the disk
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-rename", &error));
+    idle ();
+    ck_assert_str_eq (lsp_asked, "gqlls/rename");
+    ck_assert_ptr_null (strstr (lsp_params, "newName"));
+    answer ("The new name of the fragment F:",
+            "\x15"
+            "New" T_ENTER);
+    lsp_answer (named, FALSE);
+    ck_assert (answered ());
+    ck_assert_ptr_nonnull (strstr (lsp_params, "New"));
+    text = g_strdup_printf (
+        "{\"kind\": \"fragment\", \"name\": \"F\", \"operation\": \"\", \"files\": ["
+        "{\"path\": \"%s\", \"open\": true, \"edits\": [{\"from\": 26, \"to\": 27, \"text\": "
+        "\"New\"}]}, "
+        "{\"path\": \"%s\", \"open\": false, \"edits\": [{\"from\": 9, \"to\": 10, \"text\": "
+        "\"New\"}]}]}",
+        path, beside);
+    lsp_answer (text, FALSE);
+    g_free (text);
+    ck_file_text ("n.graphql", "query Q($x: Int) { a { ...New } }\n");
+    ck_file_text ("z.graphql", "fragment New on T { a }\n");
+
+    // a variable: its key too
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-rename", &error));
+    idle ();
+    answer ("The new name of the variable x:",
+            "\x15"
+            "y" T_ENTER);
+    lsp_answer ("{\"kind\": \"variable\", \"name\": \"x\"}", FALSE);
+    text = g_strdup_printf (
+        "{\"kind\": \"variable\", \"name\": \"x\", \"operation\": \"Q\", "
+        "\"variables\": \"{ \\\"y\\\": 1 }\", \"files\": [{\"path\": \"%s\", \"open\": true, "
+        "\"edits\": [{\"from\": 9, \"to\": 10, \"text\": \"y\"}]}]}",
+        path);
+    lsp_answer (text, FALSE);
+    g_free (text);
+    ck_file_text ("n.graphql", "query Q($y: Int) { a { ...New } }\n");
+    ck_file_text ("n.graphql.var", "{\n  \"Q\": { \"y\": 1 }\n}\n");
+
+    // the other open, a letter typed in it: nothing is renamed
+    arg = edit_arg_new (beside, 0);
+    ck_assert (edit_load_file_from_filename (dlg, arg));
+    edit_arg_free (arg);
+    idle ();
+    key ('#');
+    idle ();
+    arg = edit_arg_new (path, 0);
+    ck_assert (edit_load_file_from_filename (dlg, arg));
+    edit_arg_free (arg);
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-rename", &error));
+    idle ();
+    answer ("The new name of the fragment New:",
+            "\x15"
+            "Z" T_ENTER);
+    lsp_answer ("{\"kind\": \"fragment\", \"name\": \"New\"}", FALSE);
+    answer ("z.graphql has changes not saved: save it", T_ENTER);
+    text = g_strdup_printf (
+        "{\"kind\": \"fragment\", \"name\": \"New\", \"operation\": \"\", \"files\": ["
+        "{\"path\": \"%s\", \"open\": true, \"edits\": [{\"from\": 26, \"to\": 29, \"text\": "
+        "\"Z\"}]}, "
+        "{\"path\": \"%s\", \"open\": true, \"edits\": [{\"from\": 10, \"to\": 13, \"text\": "
+        "\"Z\"}]}]}",
+        path, beside);
+    lsp_answer (text, FALSE);
+    g_free (text);
+    ck_assert (answered ());
+    ck_file_text ("n.graphql", "query Q($y: Int) { a { ...New } }\n");
+    ck_file_text ("z.graphql", "fragment New on T { a }\n");
+    g_free (path);
+    g_free (beside);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The first click in an operation turns the gutter on for its marks: the text moves from under the
    mouse, and the click marks nothing for that */
 START_TEST (test_graphql_first_click)
@@ -1718,6 +1887,9 @@ main (void)
     tcase_add_test (tc_core, test_offers_left);
     tcase_add_test (tc_core, test_graphql_start);
     tcase_add_test (tc_core, test_graphql_first_click);
+    tcase_add_test (tc_core, test_graphql_format);
+    tcase_add_test (tc_core, test_graphql_extract);
+    tcase_add_test (tc_core, test_graphql_rename);
     tcase_add_test (tc_core, test_graphql_new_collection);
 
     return mctest_run_all (tc_core);
