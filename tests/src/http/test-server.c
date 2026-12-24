@@ -116,6 +116,144 @@ gzip_of_zeros (gsize n)
 
 /* --------------------------------------------------------------------------------------------- */
 
+static gboolean
+recv_all (int fd, void *data, size_t len)
+{
+    char *p = (char *) data;
+
+    while (len != 0)
+    {
+        const ssize_t n = recv (fd, p, len, 0);
+
+        if (n <= 0)
+            return FALSE;
+        p += n;
+        len -= (size_t) n;
+    }
+    return TRUE;
+}
+
+/* A frame of a WebSocket; @first is its first byte, the end of the message and the kind */
+static void
+ws_send (int fd, guint8 first, const void *data, size_t len)
+{
+    guint8 head[10] = { first };
+    size_t n = 2, i;
+
+    if (len < 126)
+        head[1] = (guint8) len;
+    else
+    {
+        const size_t bytes = len < 65536 ? 2 : 8;
+
+        head[1] = bytes == 2 ? 126 : 127;
+        for (i = 0; i < bytes; i++)
+            head[2 + i] = (guint8) ((guint64) len >> (8 * (bytes - 1 - i)));
+        n += bytes;
+    }
+    send_all (fd, head, n);
+    send_all (fd, data, len);
+}
+
+static void
+serve_socket (int fd, const GString *request)
+{
+    const char *key = strstr (request->str, "Sec-WebSocket-Key: ");
+    char *k, *joined, *accept;
+    guint8 sum[20], head[2];
+    gsize sum_len = sizeof (sum);
+    GChecksum *sha;
+
+    if (key == NULL)
+    {
+        respond (fd, 400, "");
+        return;
+    }
+    key += strlen ("Sec-WebSocket-Key: ");
+    k = g_strndup (key, strcspn (key, "\r"));
+    joined = g_strconcat (k, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11", (char *) NULL);
+    sha = g_checksum_new (G_CHECKSUM_SHA1);
+    g_checksum_update (sha, (const guchar *) joined, -1);
+    g_checksum_get_digest (sha, sum, &sum_len);
+    g_checksum_free (sha);
+    accept = g_base64_encode (sum, sum_len);
+    g_free (joined);
+    joined = g_strdup_printf ("HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                              "Sec-WebSocket-Accept: %s\r\n\r\n",
+                              accept);
+    send_all (fd, joined, strlen (joined));
+    g_free (joined);
+    g_free (accept);
+    g_free (k);
+
+    while (recv_all (fd, head, 2))
+    {
+        guint8 ext[8], mask[4];
+        size_t len = head[1] & 0x7f, i;
+        const size_t bytes = len == 126 ? 2 : len == 127 ? 8 : 0;
+        char *text;
+
+        if (!recv_all (fd, ext, bytes) || !recv_all (fd, mask, 4))
+            return;
+        if (bytes != 0)
+            for (len = 0, i = 0; i < bytes; i++)
+                len = len << 8 | ext[i];
+        text = g_malloc (len + 1);
+        if (!recv_all (fd, text, len))
+        {
+            g_free (text);
+            return;
+        }
+        for (i = 0; i < len; i++)
+            text[i] = (char) (text[i] ^ mask[i % 4]);
+        text[len] = '\0';
+
+        if ((head[0] & 0x0f) == 0x8)
+        {
+            ws_send (fd, 0x88, text, len);
+            g_free (text);
+            return;
+        }
+        if ((head[0] & 0x0f) == 0xa)  // the pong
+            ;
+        else if (strcmp (text, "bye") == 0)
+            ws_send (fd, 0x88, "\x03\xe8", 2);
+        else if (strcmp (text, "deny") == 0)
+            ws_send (fd, 0x88, "\x11\x31no entry", 10);
+        else if (strcmp (text, "drop") == 0)
+        {
+            g_free (text);
+            return;
+        }
+        else if (strcmp (text, "split") == 0)
+        {
+            ws_send (fd, 0x01, "one ", 4);
+            ws_send (fd, 0x89, "p", 1);
+            ws_send (fd, 0x80, "message", 7);
+        }
+        else if (strcmp (text, "many") == 0)
+            for (i = 0; i < 1000; i++)
+            {
+                char *n = g_strdup_printf ("%zu", i);
+
+                ws_send (fd, 0x81, n, strlen (n));
+                g_free (n);
+            }
+        else if (strcmp (text, "big") == 0)
+        {
+            char *big = g_strnfill (100000, 'x');
+
+            ws_send (fd, 0x81, big, 100000);
+            g_free (big);
+        }
+        else
+            ws_send (fd, 0x81, text, len);
+        g_free (text);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 serve (int fd, const char *method, const char *target, const GString *request)
 {
@@ -199,6 +337,8 @@ serve (int fd, const char *method, const char *target, const GString *request)
     }
     else if (strcmp (target, "/setcookie") == 0)
         respond_with (fd, 200, "Set-Cookie: sid=abc; Path=/\r\n", "set", 3);
+    else if (strcmp (target, "/ws") == 0)
+        serve_socket (fd, request);
     else if (strcmp (target, "/loop") == 0)
         respond_with (fd, 302, "Location: /loop\r\n", "", 0);
     else

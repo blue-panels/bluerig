@@ -56,12 +56,17 @@
 /* How long the thread sleeps in curl_multi_poll () when nothing wakes it */
 #define HTTP_WORKER_POLL_MS 1000
 
+/* The bytes of the texts of the WebSockets the editor has not taken yet: over it they are not read,
+   and the server waits */
+#define HTTP_WORKER_WAITING_MAX (8 * 1024 * 1024)
+
 /*** file scope type declarations ****************************************************************/
 
 typedef enum
 {
     HTTP_COMMAND_START,
-    HTTP_COMMAND_CANCEL
+    HTTP_COMMAND_CANCEL,
+    HTTP_COMMAND_SEND
 } http_command_type_t;
 
 typedef struct
@@ -69,6 +74,7 @@ typedef struct
     http_command_type_t type;
     guint64 id;
     http_request_t *request;  // START
+    char *text;               // SEND
 } http_command_t;
 
 /* A transfer of the thread: a request and the hops of its redirects */
@@ -87,6 +93,13 @@ typedef struct
     const char *failed;  // the kind of an error of the plugin's own, NULL for none
     char *failure;       // and its message
     char error[HTTP_CURL_ERROR_SIZE];
+    // a WebSocket that is open
+    gboolean open;
+    int fd;
+    GQueue out;      // char *, the texts to go
+    gint64 tick;     // when the editor is to be told that a second has gone
+    gsize out_done;  // the bytes of the first of them that have gone
+    GString *in;     // the message that comes, its frames so far
 } http_transfer_t;
 
 struct http_worker_t
@@ -106,10 +119,12 @@ struct http_worker_t
     GPtrArray *done;  // http_done_t
     gboolean woken;   // a byte is in the pipe, not read yet
     gboolean stop;    // the thread has to end
+    gsize waiting;    // the bytes of the texts in done: too many, and no socket is read
     CURLM *multi;     // NULL once the thread has let it go: no wakeup then
 
     // the thread's own
     GHashTable *transfers;  // id -> http_transfer_t
+    long sockets;           // those that are open
 };
 
 /*** forward declarations (file scope functions) *************************************************/
@@ -126,6 +141,7 @@ http_command_free (gpointer data)
     http_command_t *command = (http_command_t *) data;
 
     http_request_free (command->request);
+    g_free (command->text);
     g_free (command);
 }
 
@@ -143,13 +159,14 @@ http_worker_wake (http_worker_t *worker)
 
 static void
 http_worker_command (http_worker_t *worker, http_command_type_t type, guint64 id,
-                     http_request_t *request)
+                     http_request_t *request, const char *text)
 {
     http_command_t *command = g_new0 (http_command_t, 1);
 
     command->type = type;
     command->id = id;
     command->request = request;
+    command->text = g_strdup (text);
     g_mutex_lock (&worker->lock);
     g_queue_push_tail (&worker->commands, command);
     http_worker_wake (worker);
@@ -235,8 +252,6 @@ http_request_has_header (const http_request_t *request, const char *name)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* --------------------------------------------------------------------------------------------- */
-
 static void
 http_transfer_add_header (const http_curl_t *curl, http_transfer_t *t, const char *line)
 {
@@ -262,8 +277,14 @@ http_transfer_setup (const http_curl_t *curl, http_transfer_t *t)
     t->easy = easy;
 
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_URL, request->url);
-    curl->curl_easy_setopt (easy, HTTP_CURLOPT_PROTOCOLS,
-                            HTTP_CURLPROTO_HTTP | HTTP_CURLPROTO_HTTPS);
+    if (request->socket)
+    {
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_PROTOCOLS_STR, "ws,wss");
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_CONNECT_ONLY, HTTP_CURL_CONNECT_ONLY_WS);
+    }
+    else
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_PROTOCOLS,
+                                HTTP_CURLPROTO_HTTP | HTTP_CURLPROTO_HTTPS);
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_REDIR_PROTOCOLS,
                             HTTP_CURLPROTO_HTTP | HTTP_CURLPROTO_HTTPS);
     // the redirects are the plugin's to follow, by its rules
@@ -277,12 +298,15 @@ http_transfer_setup (const http_curl_t *curl, http_transfer_t *t)
     // no proxy, not even of the environment, until one is set up in the open
     curl->curl_easy_setopt (easy, HTTP_CURLOPT_PROXY, "");
     // every encoding libcurl knows, the body decoded
-    curl->curl_easy_setopt (easy, HTTP_CURLOPT_ACCEPT_ENCODING, "");
+    if (!request->socket)
+        curl->curl_easy_setopt (easy, HTTP_CURLOPT_ACCEPT_ENCODING, "");
     // the time left of the whole request, whatever hop this is
     {
         const long left = (long) MAX (1, (t->deadline - g_get_monotonic_time ()) / 1000);
 
-        curl->curl_easy_setopt (easy, HTTP_CURLOPT_TIMEOUT_MS, left);
+        // a WebSocket is open as long as the user wants it
+        if (!request->socket)
+            curl->curl_easy_setopt (easy, HTTP_CURLOPT_TIMEOUT_MS, left);
         curl->curl_easy_setopt (easy, HTTP_CURLOPT_CONNECTTIMEOUT_MS,
                                 MIN (left, request->connect_timeout_ms));
     }
@@ -367,6 +391,8 @@ http_error_kind (CURLcode code)
         return "connect";
     case HTTP_CURLE_OPERATION_TIMEDOUT:
         return "timeout";
+    case HTTP_CURLE_HTTP_RETURNED_ERROR:
+        return "refused";
     case HTTP_CURLE_SSL_CONNECT_ERROR:
     case HTTP_CURLE_SSL_ENGINE_NOTFOUND:
     case HTTP_CURLE_SSL_CERTPROBLEM:
@@ -387,6 +413,45 @@ http_error_kind (CURLcode code)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* Put @done in the queue of the editor, and wake it */
+static void
+http_worker_push (http_worker_t *worker, http_done_t *done)
+{
+    gboolean wake;
+
+    g_mutex_lock (&worker->lock);
+    g_ptr_array_add (worker->done, done);
+    if (done->text != NULL)
+        worker->waiting += strlen (done->text);
+    wake = !worker->woken;
+    worker->woken = TRUE;
+    g_mutex_unlock (&worker->lock);
+
+    if (wake)
+    {
+        const char byte = 1;
+        ssize_t written;
+
+        // a full pipe has a byte already: the editor reads the queue all the same
+        do
+            written = write (worker->fds[1], &byte, 1);
+        while (written < 0 && errno == EINTR);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* A socket holds its connection as long as it is open: it takes none from the requests */
+static void
+http_worker_connections (http_worker_t *worker, int sockets)
+{
+    worker->sockets += sockets;
+    (void) worker->curl->curl_multi_setopt (worker->multi, HTTP_CURLMOPT_MAX_TOTAL_CONNECTIONS,
+                                            (long) HTTP_WORKER_PARALLEL + worker->sockets);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* Put a transfer that has ended in the queue of the editor, and free the rest of it */
 static void
 http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state, CURLcode code)
@@ -394,7 +459,6 @@ http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state
     const http_curl_t *curl = worker->curl;
     http_response_t *response = t->response;
     http_done_t *done;
-    gboolean wake;
 
     response->state = state;
     response->total_ms = (double) (g_get_monotonic_time () - t->started) / 1000.0;
@@ -438,34 +502,24 @@ http_transfer_end (http_worker_t *worker, http_transfer_t *t, http_state_t state
         (void) curl->curl_multi_remove_handle (worker->multi, t->easy);
         curl->curl_easy_cleanup (t->easy);
     }
+    if (t->open)
+        http_worker_connections (worker, -1);
     if (t->headers != NULL)
         curl->curl_slist_free_all (t->headers);
     http_request_free (t->request);
     g_hash_table_destroy (t->seen);
     g_free (t->failure);
+    g_queue_clear_full (&t->out, g_free);
+    if (t->in != NULL)
+        g_string_free (t->in, TRUE);
 
-    done = g_new (http_done_t, 1);
+    done = g_new0 (http_done_t, 1);
     done->id = t->id;
     done->response = response;
     g_hash_table_remove (worker->transfers, &t->id);
     g_free (t);
 
-    g_mutex_lock (&worker->lock);
-    g_ptr_array_add (worker->done, done);
-    wake = !worker->woken;
-    worker->woken = TRUE;
-    g_mutex_unlock (&worker->lock);
-
-    if (wake)
-    {
-        const char byte = 1;
-        ssize_t written;
-
-        // a full pipe has a byte already: the editor reads the queue all the same
-        do
-            written = write (worker->fds[1], &byte, 1);
-        while (written < 0 && errno == EINTR);
-    }
+    http_worker_push (worker, done);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -482,6 +536,8 @@ http_worker_begin (http_worker_t *worker, guint64 id, http_request_t *request)
     t->response = http_response_new (worker->kept);
     t->started = g_get_monotonic_time ();
     t->deadline = t->started + (gint64) request->timeout_ms * 1000;
+    t->fd = -1;
+    g_queue_init (&t->out);
     t->seen = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
     g_hash_table_add (t->seen, g_strconcat (request->method, " ", request->url, (char *) NULL));
     g_hash_table_insert (worker->transfers, &t->id, t);
@@ -494,6 +550,251 @@ http_worker_begin (http_worker_t *worker, guint64 id, http_request_t *request)
         t->easy = NULL;
         http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
     }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The WebSockets: the handshake is libcurl's, as any request; then the handle stays in the multi
+   handle, and the thread sends and receives the frames by itself */
+
+/* Say that this side goes, if it goes at once */
+static void
+http_socket_goodbye (http_worker_t *worker, http_transfer_t *t)
+{
+    // 1000, a normal end
+    static const char code[] = { 0x03, (char) 0xe8 };
+    size_t sent = 0;
+
+    if (t->open)
+        (void) worker->curl->curl_ws_send (t->easy, code, sizeof (code), &sent, 0,
+                                           HTTP_CURLWS_CLOSE);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The handshake is done */
+static void
+http_socket_opened (http_worker_t *worker, http_transfer_t *t)
+{
+    http_done_t *done;
+    int fd = -1;
+
+    if (worker->curl->curl_easy_getinfo (t->easy, HTTP_CURLINFO_ACTIVESOCKET, &fd) != HTTP_CURLE_OK
+        || fd < 0)
+    {
+        http_transfer_fail (t, "io", g_strdup ("the socket is gone"));
+        http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
+        return;
+    }
+    t->fd = fd;
+    t->open = TRUE;
+    t->tick = g_get_monotonic_time () + G_USEC_PER_SEC;
+    http_worker_connections (worker, 1);
+    t->in = g_string_new (NULL);
+    done = g_new0 (http_done_t, 1);
+    done->id = t->id;
+    http_worker_push (worker, done);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The other side has said that it goes: the normal end, or why */
+static void
+http_socket_closed (http_worker_t *worker, http_transfer_t *t)
+{
+    const unsigned char *data = (const unsigned char *) t->in->str;
+    const int code = t->in->len >= 2 ? data[0] << 8 | data[1] : 1005;
+
+    http_socket_goodbye (worker, t);
+    if (code == 1000)
+    {
+        http_transfer_end (worker, t, HTTP_STATE_COMPLETE, HTTP_CURLE_OK);
+        return;
+    }
+    if (t->in->len > 2)
+    {
+        char *why = http_text_clean (t->in->str + 2, t->in->len - 2);
+
+        http_transfer_fail (t, "closed",
+                            g_strdup_printf ("the server has closed it: %d %s", code, why));
+        g_free (why);
+    }
+    else
+        http_transfer_fail (t, "closed", g_strdup_printf ("the server has closed it: %d", code));
+    http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Send what is to go, as much as goes now; FALSE when the transfer has ended */
+static gboolean
+http_socket_flush (http_worker_t *worker, http_transfer_t *t)
+{
+    const char *text;
+
+    while ((text = (const char *) g_queue_peek_head (&t->out)) != NULL)
+    {
+        const size_t len = strlen (text);
+        size_t sent = 0;
+        const CURLcode code = worker->curl->curl_ws_send (
+            t->easy, text + t->out_done, len - t->out_done, &sent, 0, HTTP_CURLWS_TEXT);
+
+        t->out_done += sent;
+        if (code == HTTP_CURLE_AGAIN || (code == HTTP_CURLE_OK && t->out_done < len))
+        {
+            if (code == HTTP_CURLE_AGAIN || sent == 0)
+                return TRUE;
+            continue;
+        }
+        if (code != HTTP_CURLE_OK)
+        {
+            http_transfer_end (worker, t, HTTP_STATE_ERROR, code);
+            return FALSE;
+        }
+        g_free (g_queue_pop_head (&t->out));
+        t->out_done = 0;
+    }
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Whether the editor has more texts to take than it should: the sockets wait */
+static gboolean
+http_worker_full (http_worker_t *worker)
+{
+    gboolean full;
+
+    g_mutex_lock (&worker->lock);
+    full = worker->waiting > HTTP_WORKER_WAITING_MAX;
+    g_mutex_unlock (&worker->lock);
+    return full;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Take what has come, all of it: libcurl may hold more than the socket shows */
+static void
+http_socket_receive (http_worker_t *worker, http_transfer_t *t)
+{
+    char buf[16 * 1024];
+
+    while (!http_worker_full (worker))
+    {
+        const http_curl_ws_frame_t *frame = NULL;
+        size_t got = 0;
+        const CURLcode code = worker->curl->curl_ws_recv (t->easy, buf, sizeof (buf), &got, &frame);
+
+        if (code == HTTP_CURLE_AGAIN)
+            return;
+        if (code != HTTP_CURLE_OK || frame == NULL)
+        {
+            http_transfer_fail (t, "closed", g_strdup ("the server has dropped the connection"));
+            http_transfer_end (worker, t, HTTP_STATE_ERROR, code);
+            return;
+        }
+        // libcurl answers a ping by itself
+        if ((frame->flags & (HTTP_CURLWS_PING | HTTP_CURLWS_PONG)) != 0)
+            continue;
+        if ((frame->flags & HTTP_CURLWS_CLOSE) != 0 && frame->offset == 0)
+            g_string_truncate (t->in, 0);
+        if (t->in->len + got > t->request->max_response_bytes)
+        {
+            http_transfer_fail (t, "limit",
+                                g_strdup ("a message is larger than max_response_bytes"));
+            http_socket_goodbye (worker, t);
+            http_transfer_end (worker, t, HTTP_STATE_ERROR, HTTP_CURLE_OK);
+            return;
+        }
+        g_string_append_len (t->in, buf, (gssize) got);
+        // more of the frame, or of the message, to come
+        if (frame->bytesleft > 0)
+            continue;
+        if ((frame->flags & HTTP_CURLWS_CLOSE) != 0)
+        {
+            http_socket_closed (worker, t);
+            return;
+        }
+        if ((frame->flags & HTTP_CURLWS_CONT) == 0)
+        {
+            http_done_t *done = g_new0 (http_done_t, 1);
+
+            done->id = t->id;
+            done->text = g_utf8_validate (t->in->str, (gssize) t->in->len, NULL)
+                ? g_strndup (t->in->str, t->in->len)
+                : http_text_clean (t->in->str, t->in->len);
+            g_string_truncate (t->in, 0);
+            http_worker_push (worker, done);
+        }
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Tell the editor of the seconds of an open socket; the milliseconds to the next one, @ms at most
+ */
+static int
+http_socket_tick (http_worker_t *worker, http_transfer_t *t, int ms)
+{
+    const gint64 now = g_get_monotonic_time ();
+
+    if (now >= t->tick)
+    {
+        http_done_t *done = g_new0 (http_done_t, 1);
+
+        done->id = t->id;
+        done->tick = TRUE;
+        http_worker_push (worker, done);
+        // the seconds missed are not made up for
+        t->tick += (1 + (now - t->tick) / G_USEC_PER_SEC) * G_USEC_PER_SEC;
+    }
+    return (int) MIN ((gint64) ms, (t->tick - now) / 1000 + 1);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The sockets that are open: their turn; what is to be waited for of them, an array to be freed,
+   and in *ms how long */
+static GArray *
+http_worker_sockets (http_worker_t *worker, int *ms)
+{
+    GArray *fds = g_array_new (FALSE, TRUE, sizeof (http_curl_waitfd_t));
+    GPtrArray *open = g_ptr_array_new ();
+    GHashTableIter iter;
+    gpointer value;
+    gboolean full;
+    guint i;
+
+    // one that ends goes from the table: not while it is walked
+    g_hash_table_iter_init (&iter, worker->transfers);
+    while (g_hash_table_iter_next (&iter, NULL, &value))
+        if (((const http_transfer_t *) value)->open)
+            g_ptr_array_add (open, value);
+    for (i = 0; i < open->len; i++)
+    {
+        http_transfer_t *t = (http_transfer_t *) g_ptr_array_index (open, i);
+
+        if (http_socket_flush (worker, t))
+            http_socket_receive (worker, t);
+    }
+    g_ptr_array_free (open, TRUE);
+
+    full = http_worker_full (worker);
+    g_hash_table_iter_init (&iter, worker->transfers);
+    while (g_hash_table_iter_next (&iter, NULL, &value))
+    {
+        http_transfer_t *t = (http_transfer_t *) value;
+        http_curl_waitfd_t w = { t->fd, 0, 0 };
+
+        if (!t->open)
+            continue;
+        *ms = http_socket_tick (worker, t, *ms);
+        w.events = (short) ((full ? 0 : HTTP_CURL_WAIT_POLLIN)
+                            | (g_queue_is_empty (&t->out) ? 0 : HTTP_CURL_WAIT_POLLOUT));
+        if (w.events != 0)
+            g_array_append_val (fds, w);
+    }
+    return fds;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -526,7 +827,21 @@ http_worker_commands (http_worker_t *worker)
 
             // one that has ended is in the queue of the editor already: the cancel loses
             if (t != NULL)
+            {
+                http_socket_goodbye (worker, t);
                 http_transfer_end (worker, t, HTTP_STATE_CANCELLED, HTTP_CURLE_OK);
+            }
+        }
+        else if (command->type == HTTP_COMMAND_SEND)
+        {
+            http_transfer_t *t =
+                (http_transfer_t *) g_hash_table_lookup (worker->transfers, &command->id);
+
+            if (t != NULL && t->open)
+            {
+                g_queue_push_tail (&t->out, command->text);
+                command->text = NULL;
+            }
         }
         http_command_free (command);
     }
@@ -671,6 +986,8 @@ http_worker_finished (http_worker_t *worker)
                 continue;
             if (code != HTTP_CURLE_OK)
                 http_transfer_end (worker, t, HTTP_STATE_ERROR, code);
+            else if (t->request->socket)
+                http_socket_opened (worker, t);
             else if (!http_transfer_redirect (worker, t))
                 http_transfer_end (worker, t, HTTP_STATE_COMPLETE, code);
         }
@@ -698,11 +1015,15 @@ http_worker_thread (gpointer data)
 
     while (http_worker_commands (worker))
     {
-        int running = 0;
+        int running = 0, ms = HTTP_WORKER_POLL_MS;
+        GArray *fds;
 
         (void) curl->curl_multi_perform (worker->multi, &running);
         http_worker_finished (worker);
-        (void) curl->curl_multi_poll (worker->multi, NULL, 0, HTTP_WORKER_POLL_MS, NULL);
+        fds = http_worker_sockets (worker, &ms);
+        (void) curl->curl_multi_poll (worker->multi, fds->len != 0 ? fds->data : NULL, fds->len, ms,
+                                      NULL);
+        g_array_free (fds, TRUE);
     }
 
     // the end: what runs is cancelled, for nobody to read
@@ -710,6 +1031,7 @@ http_worker_thread (gpointer data)
     while (g_hash_table_iter_next (&iter, NULL, &value))
     {
         g_hash_table_iter_steal (&iter);
+        http_socket_goodbye (worker, (http_transfer_t *) value);
         http_transfer_end (worker, (http_transfer_t *) value, HTTP_STATE_CANCELLED, HTTP_CURLE_OK);
     }
 
@@ -740,6 +1062,10 @@ http_worker_woken (int fd, void *data)
     worker->woken = FALSE;
     done = worker->done;
     worker->done = g_ptr_array_new_with_free_func (http_done_free);
+    // the sockets were not read: they are again
+    if (worker->waiting > HTTP_WORKER_WAITING_MAX)
+        http_worker_wake (worker);
+    worker->waiting = 0;
     g_mutex_unlock (&worker->lock);
 
     if (done->len != 0)
@@ -839,7 +1165,7 @@ http_worker_free (http_worker_t *worker)
 void
 http_worker_start (http_worker_t *worker, guint64 id, http_request_t *request)
 {
-    http_worker_command (worker, HTTP_COMMAND_START, id, request);
+    http_worker_command (worker, HTTP_COMMAND_START, id, request, NULL);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -847,7 +1173,15 @@ http_worker_start (http_worker_t *worker, guint64 id, http_request_t *request)
 void
 http_worker_cancel (http_worker_t *worker, guint64 id)
 {
-    http_worker_command (worker, HTTP_COMMAND_CANCEL, id, NULL);
+    http_worker_command (worker, HTTP_COMMAND_CANCEL, id, NULL, NULL);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+void
+http_worker_send (http_worker_t *worker, guint64 id, const char *text)
+{
+    http_worker_command (worker, HTTP_COMMAND_SEND, id, NULL, text);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -858,6 +1192,7 @@ http_done_free (gpointer data)
     http_done_t *done = (http_done_t *) data;
 
     http_response_free (done->response);
+    g_free (done->text);
     g_free (done);
 }
 

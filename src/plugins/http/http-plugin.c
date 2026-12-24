@@ -33,7 +33,8 @@
  *  Methods, with their arguments and answers, a{sv}:
  *
  *    capabilities   -> protocol_version, available, error (when not), curl_version,
- *                      tls_backend, async_dns, http2, http3, options (the keys of start)
+ *                      tls_backend, async_dns, http2, http3, websocket, options (the keys of
+ *                      start)
  *    open_session   -> session (a token)
  *    close_session  session: what runs is cancelled, the results go
  *    start          session, method, url, headers (a list of { name, value }), body (a string,
@@ -41,7 +42,8 @@
  *                   http_version ("1.0", "1.1", "2"), redirect ({ follow = true, max = 10 }),
  *                   cookies (true: those of the session, each sent to its site only), auth
  *                   ({ type = "digest" or "basic", user, password }: libcurl answers the
- *                   challenge) -> id
+ *                   challenge) -> id.  A url of ws or wss opens a WebSocket: GET with no body;
+ *                   timeout_ms is that of the handshake, max_response_bytes that of one message
  *    clear_cookies  session: the cookies of the session go
  *    read_private   path -> data: a file of secrets, read only when it is a plain file of the
  *                   user's, no link, 0600; "missing", "unsafe" (with what to do), "io"
@@ -49,6 +51,9 @@
  *                   the same way), size: for a script that sends a file, a plain one
  *    file_hash      path, or data (the bytes) -> sha256 (hex): what a script trusts is a
  *                   content, not a name; "missing" when the file is not there
+ *    receive        session, id -> opened (the handshake is done), messages (the texts that have
+ *                   come since the last call), dropped (how many of them had no room)
+ *    send           session, id, text: by a WebSocket that is open; "not_open" when it is not
  *    cancel         session, id -> accepted; reason (already_finished, unknown_request) when not
  *    result         session, id -> state (pending, complete, error, cancelled), status,
  *                   http_version, headers, trailers, body_size, total_ms, url, redirects,
@@ -65,8 +70,14 @@
  *  Signal "finished", id, state: a request has ended; its result waits for the session that
  *  started it.  The signal says nothing else: every script hears it.
  *
+ *  Signal "message", id: a WebSocket has opened, or texts have come; receive gives them.  One
+ *  signal until the next receive, however many come.  A socket ends as any request, "finished":
+ *  complete when the server has closed it with 1000, cancelled by a cancel, or an error.
+ *  Signal "tick", id: a second more that a WebSocket is open, for a clock on the screen.
+ *
  *  A status of 4xx or 5xx is a response like any other: state complete.  The errors, error_kind:
- *  invalid_request, busy, dns, connect, tls, timeout, io, limit, redirect_policy, internal.
+ *  invalid_request, busy, dns, connect, tls, timeout, io, limit, redirect_policy, internal; of a
+ *  WebSocket also refused (the server answers with no socket) and closed (with the code it gave).
  *
  *  The redirects 301, 302, 303, 307 and 308 are followed on the origin of the request only, and
  *  from http to https on its host: a redirect elsewhere, or from https to http, ends the request
@@ -103,6 +114,7 @@
 #define HTTP_RESULTS_MAX      32                   // requests running and results not released
 #define HTTP_BODIES_MAX       (128 * 1024 * 1024)  // the bodies of the results kept, together
 #define HTTP_RESULT_TTL_US    (5 * 60 * G_USEC_PER_SEC)  // a result nobody asked for goes after it
+#define HTTP_MESSAGES_MAX     (16 * 1024 * 1024)  // the texts of a socket nobody has received
 #define HTTP_READ_MAX         (64 * 1024)
 #define HTTP_TOKEN_BYTES      16
 
@@ -120,6 +132,13 @@ typedef struct
     gint64 ended;               // monotonic time of the end
     gboolean cancelled;         // a cancel has gone to the worker
     gboolean asked;             // the result has been asked for: it does not expire
+    // a WebSocket
+    gboolean socket;
+    gboolean opened;  // the handshake is done
+    gboolean told;    // the signal "message" has gone, and no receive has come since
+    GQueue messages;  // char *, the texts not received yet
+    gsize bytes;      // of them
+    gint64 dropped;   // the oldest of them, gone for want of room
 } http_item_t;
 
 struct http_session_t
@@ -173,6 +192,7 @@ http_item_free (gpointer data)
     if (item->session != NULL)
         g_hash_table_remove (item->session->items, item->id);
     http_response_free (item->response);
+    g_queue_clear_full (&item->messages, g_free);
     g_free (item->id);
     g_free (item);
 }
@@ -275,11 +295,31 @@ http_expire (http_plugin_t *p)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* The worker tells of the requests that have ended */
+/* A text that has come by a socket: the item takes it; the oldest go when there is no room */
+static void
+http_item_message (http_item_t *item, char *text)
+{
+    g_queue_push_tail (&item->messages, text);
+    item->bytes += strlen (text);
+    while (item->bytes > HTTP_MESSAGES_MAX && g_queue_get_length (&item->messages) > 1)
+    {
+        char *oldest = (char *) g_queue_pop_head (&item->messages);
+
+        item->bytes -= strlen (oldest);
+        item->dropped++;
+        g_free (oldest);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The worker tells of the requests that have ended, and of what came by the sockets */
 static void
 http_requests_done (GPtrArray *done, void *data)
 {
     http_plugin_t *p = (http_plugin_t *) data;
+    GPtrArray *ticks = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
+    GPtrArray *messages = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
     GPtrArray *signals = g_ptr_array_new_with_free_func ((GDestroyNotify) g_variant_unref);
     guint i;
 
@@ -294,7 +334,31 @@ http_requests_done (GPtrArray *done, void *data)
             continue;
         if (item->session == NULL)
         {
-            g_hash_table_remove (p->items, &d->id);
+            // a socket of a closed session: its cancel is on the way, the end comes yet
+            if (d->response != NULL)
+                g_hash_table_remove (p->items, &d->id);
+            continue;
+        }
+        if (d->tick)
+        {
+            g_variant_dict_init (&dict, NULL);
+            g_variant_dict_insert (&dict, "id", "s", item->id);
+            g_ptr_array_add (ticks, g_variant_ref_sink (g_variant_dict_end (&dict)));
+            continue;
+        }
+        if (d->response == NULL)
+        {
+            item->opened = TRUE;
+            if (d->text != NULL)
+                http_item_message (item, d->text);
+            d->text = NULL;
+            if (!item->told)
+            {
+                item->told = TRUE;
+                g_variant_dict_init (&dict, NULL);
+                g_variant_dict_insert (&dict, "id", "s", item->id);
+                g_ptr_array_add (messages, g_variant_ref_sink (g_variant_dict_end (&dict)));
+            }
             continue;
         }
         item->response = d->response;
@@ -308,6 +372,15 @@ http_requests_done (GPtrArray *done, void *data)
     }
     g_ptr_array_free (done, TRUE);
 
+    for (i = 0; i < ticks->len; i++)
+        p->host->service_emit (p->host, HTTP_SERVICE, "tick",
+                               (GVariant *) g_ptr_array_index (ticks, i));
+    g_ptr_array_free (ticks, TRUE);
+    // the texts before the end
+    for (i = 0; i < messages->len; i++)
+        p->host->service_emit (p->host, HTTP_SERVICE, "message",
+                               (GVariant *) g_ptr_array_index (messages, i));
+    g_ptr_array_free (messages, TRUE);
     for (i = 0; i < signals->len; i++)
         p->host->service_emit (p->host, HTTP_SERVICE, "finished",
                                (GVariant *) g_ptr_array_index (signals, i));
@@ -412,6 +485,7 @@ http_call_capabilities (http_plugin_t *p)
                            (info->features & HTTP_CURL_VERSION_ASYNCHDNS) != 0);
     g_variant_dict_insert (&dict, "http2", "b", (info->features & HTTP_CURL_VERSION_HTTP2) != 0);
     g_variant_dict_insert (&dict, "http3", "b", (info->features & HTTP_CURL_VERSION_HTTP3) != 0);
+    g_variant_dict_insert (&dict, "websocket", "b", http_curl_websockets ());
     return g_variant_dict_end (&dict);
 }
 
@@ -508,6 +582,13 @@ http_call_start (http_plugin_t *p, GVariant *args, GError **error)
         http_request_free (request);
         return NULL;
     }
+    if (request->socket && !http_curl_websockets ())
+    {
+        http_request_free (request);
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED,
+                             "unavailable: WebSockets need libcurl 8.11 or later, built with them");
+        return NULL;
+    }
     if (request->cookies)
     {
         if (session->jar == NULL)
@@ -519,6 +600,8 @@ http_call_start (http_plugin_t *p, GVariant *args, GError **error)
     item->num = ++p->next;
     item->id = g_strdup_printf ("r%" G_GUINT64_FORMAT, item->num);
     item->session = session;
+    item->socket = request->socket;
+    g_queue_init (&item->messages);
     g_hash_table_insert (p->items, &item->num, item);
     g_hash_table_insert (session->items, item->id, item);
     http_worker_start (p->worker, item->num, request);
@@ -565,6 +648,72 @@ http_call_cancel (http_plugin_t *p, GVariant *args, GError **error)
         g_variant_dict_insert (&dict, "accepted", "b", TRUE);
     }
     return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The item of a WebSocket; NULL with @error, for any other too */
+static http_item_t *
+http_socket_of (http_plugin_t *p, GVariant *args, GError **error)
+{
+    http_session_t *session;
+    http_item_t *item = http_item_of (p, args, &session, error);
+
+    if (item == NULL || item->socket)
+        return item;
+    g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                         "invalid_request: the request is no WebSocket");
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+http_call_receive (http_plugin_t *p, GVariant *args, GError **error)
+{
+    http_item_t *item = http_socket_of (p, args, error);
+    GVariantDict dict;
+    GVariantBuilder texts;
+    char *text;
+
+    if (item == NULL)
+        return NULL;
+    g_variant_builder_init (&texts, G_VARIANT_TYPE_STRING_ARRAY);
+    while ((text = (char *) g_queue_pop_head (&item->messages)) != NULL)
+        g_variant_builder_add_value (&texts, g_variant_new_take_string (text));
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "opened", "b", item->opened);
+    g_variant_dict_insert_value (&dict, "messages", g_variant_builder_end (&texts));
+    g_variant_dict_insert (&dict, "dropped", "x", item->dropped);
+    item->bytes = 0;
+    item->dropped = 0;
+    item->told = FALSE;
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+http_call_send (http_plugin_t *p, GVariant *args, GError **error)
+{
+    http_item_t *item = http_socket_of (p, args, error);
+    const char *text = NULL;
+
+    if (item == NULL)
+        return NULL;
+    if (!g_variant_lookup (args, "text", "&s", &text) || *text == '\0')
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_ARGS,
+                             "invalid_request: text, not empty");
+        return NULL;
+    }
+    if (!item->opened || item->response != NULL || item->cancelled)
+    {
+        g_set_error_literal (error, MC_SERVICE_ERROR, MC_SERVICE_ERROR_FAILED, "not_open");
+        return NULL;
+    }
+    http_worker_send (p->worker, item->num, text);
+    return http_answer_empty ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -977,6 +1126,10 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
         return http_call_start (p, args, error);
     if (strcmp (method, "cancel") == 0)
         return http_call_cancel (p, args, error);
+    if (strcmp (method, "receive") == 0)
+        return http_call_receive (p, args, error);
+    if (strcmp (method, "send") == 0)
+        return http_call_send (p, args, error);
     if (strcmp (method, "result") == 0)
         return http_call_result (p, args, error);
     if (strcmp (method, "read_body") == 0)

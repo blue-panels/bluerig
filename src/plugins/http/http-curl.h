@@ -26,7 +26,10 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 /* The oldest libcurl: curl_multi_wakeup () came in 7.68.0 */
 #define HTTP_CURL_MIN_VERSION 0x074400
 
-#define HTTP_CURL_ERROR_SIZE  256
+/* The first whose WebSockets are no experiment */
+#define HTTP_CURL_WS_VERSION 0x080b00
+
+#define HTTP_CURL_ERROR_SIZE 256
 
 /* CURLoption */
 #define HTTP_CURLOPT_WRITEDATA           10001
@@ -60,7 +63,11 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLOPT_PASSWORD            10174
 #define HTTP_CURLOPT_POSTFIELDSIZE_LARGE 30120
 
+#define HTTP_CURLOPT_CONNECT_ONLY        141
+#define HTTP_CURLOPT_PROTOCOLS_STR       10318
+
 /* CURLINFO */
+#define HTTP_CURLINFO_ACTIVESOCKET  0x50002c
 #define HTTP_CURLINFO_REDIRECT_URL  0x10001f
 #define HTTP_CURLINFO_PRIVATE       0x100015
 #define HTTP_CURLINFO_RESPONSE_CODE 0x200002
@@ -115,7 +122,9 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLE_COULDNT_RESOLVE_PROXY    5
 #define HTTP_CURLE_COULDNT_RESOLVE_HOST     6
 #define HTTP_CURLE_COULDNT_CONNECT          7
+#define HTTP_CURLE_HTTP_RETURNED_ERROR      22
 #define HTTP_CURLE_WRITE_ERROR              23
+#define HTTP_CURLE_AGAIN                    81
 #define HTTP_CURLE_OPERATION_TIMEDOUT       28
 #define HTTP_CURLE_SSL_CONNECT_ERROR        35
 #define HTTP_CURLE_SSL_ENGINE_NOTFOUND      53
@@ -129,6 +138,20 @@ typedef size_t (*http_curl_write_fn) (char *ptr, size_t size, size_t nmemb, void
 #define HTTP_CURLE_SSL_ISSUER_ERROR         83
 #define HTTP_CURLE_SSL_PINNEDPUBKEYNOTMATCH 90
 #define HTTP_CURLE_SSL_INVALIDCERTSTATUS    91
+
+/* CURLOPT_CONNECT_ONLY: the handshake of a WebSocket, the frames are the program's */
+#define HTTP_CURL_CONNECT_ONLY_WS 2L
+
+/* The flags of a frame of a WebSocket */
+#define HTTP_CURLWS_TEXT  (1 << 0)
+#define HTTP_CURLWS_CONT  (1 << 2)
+#define HTTP_CURLWS_CLOSE (1 << 3)
+#define HTTP_CURLWS_PING  (1 << 4)
+#define HTTP_CURLWS_PONG  (1 << 6)
+
+/* curl_multi_poll (): what is waited for */
+#define HTTP_CURL_WAIT_POLLIN  0x0001
+#define HTTP_CURL_WAIT_POLLOUT 0x0004
 
 /*** enums ***************************************************************************************/
 
@@ -157,7 +180,28 @@ typedef struct
     const char *host;
     int features;
     const char *ssl_version;
+    long ssl_version_num;
+    const char *libz_version;
+    const char *const *protocols;  // NULL ended
 } http_curl_version_t;
+
+/* struct curl_ws_frame */
+typedef struct
+{
+    int age;
+    int flags;
+    curl_off_t offset;
+    curl_off_t bytesleft;
+    size_t len;
+} http_curl_ws_frame_t;
+
+/* struct curl_waitfd */
+typedef struct
+{
+    int fd;
+    short events;
+    short revents;
+} http_curl_waitfd_t;
 
 /* The functions of libcurl */
 typedef struct
@@ -194,6 +238,12 @@ typedef struct
     CURLSH *(*curl_share_init) (void);
     int (*curl_share_setopt) (CURLSH *share, int option, ...);
     int (*curl_share_cleanup) (CURLSH *share);
+
+    // of the WebSockets, NULL in a libcurl without them: http_curl_websockets () tells
+    CURLcode (*curl_ws_recv) (CURL *curl, void *buffer, size_t len, size_t *got,
+                              const http_curl_ws_frame_t **frame);
+    CURLcode (*curl_ws_send) (CURL *curl, const void *buffer, size_t len, size_t *sent,
+                              curl_off_t fragsize, unsigned int flags);
 } http_curl_t;
 
 /*** global variables defined in .c file *********************************************************/
@@ -206,6 +256,9 @@ const http_curl_t *http_curl_load (char **error);
 
 /* The libcurl loaded, NULL when it is not */
 const http_curl_version_t *http_curl_version (void);
+
+/* Whether the libcurl loaded has WebSockets: 8.11 and later, built with them */
+gboolean http_curl_websockets (void);
 
 /*** inline functions ****************************************************************************/
 
