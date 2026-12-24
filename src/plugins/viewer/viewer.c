@@ -38,6 +38,7 @@
  *               color of a bookmark found) -> id
  *    set_text   id, text, cursorline (when given: the window becomes a list, or stops being one)
  *    set_title  id, title
+ *    set_footer id, footer: a short text on the bottom of the frame, empty for none
  *    scroll_to  id, line
  *    move_to    id, line: the cursor to the line, the view following it
  *    show       id, focus
@@ -48,7 +49,8 @@
  *    add_type   type, suffixes (strings), starts (strings)
  *
  *  Signal "closed", id: the user closed the window.
- *  Signal "activate", id, line (from 0): a double click on a line of a window of cursorline.
+ *  Signal "activate", id, line (from 0): a double click, or Enter with nothing marked, on a line
+ *  of a window of cursorline.
  *  Signal "cursor", id, line (from 0): the user moved the cursor of a window of cursorline to
  *  another line, by a key or a press of the mouse; not when move_to does.
  *
@@ -303,7 +305,7 @@ viewer_window (viewer_t *v, GVariant *args, gint64 *id, GError **error)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* A line of a list chosen by a double click: those who listen are told, "activate" */
+/* A line of a list chosen by a double click or Enter: those who listen are told, "activate" */
 static void
 viewer_window_activated (void *data, long line)
 {
@@ -542,6 +544,15 @@ viewer_call (void *data, const char *method, GVariant *args, GError **error)
         title = viewer_arg_text (args, "title", &len);
         edit_text_window_set_title (win, title != NULL ? title : "");
         g_free (title);
+    }
+    else if (strcmp (method, "set_footer") == 0)
+    {
+        gsize len = 0;
+        char *footer;
+
+        footer = viewer_arg_text (args, "footer", &len);
+        edit_text_window_set_footer (win, footer);
+        g_free (footer);
     }
     else if (strcmp (method, "scroll_to") == 0)
     {

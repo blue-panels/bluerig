@@ -28,6 +28,9 @@ WEditWindow *edit_text_window_new (const WRect *r, const char *title);
 gboolean edit_text_window_is (const Widget *w);
 
 void edit_text_window_set_title (WEditWindow *win, const char *title);
+/* A short text on the bottom of the frame, before the scrollbar; after the title when the window is
+   fullscreen; NULL or empty: none */
+void edit_text_window_set_footer (WEditWindow *win, const char *footer);
 /* Show @text, @len bytes of it; the view stays where it was as far as the text reaches */
 void edit_text_window_set_text (WEditWindow *win, const char *text, gsize len);
 /* Make @line, from 0, the top line of the view, as far as the text lets it */
@@ -45,7 +48,8 @@ long edit_text_window_top (const WEditWindow *win);
 int edit_text_window_text_cols (const WEditWindow *win);
 int edit_text_window_text_lines (const WEditWindow *win);
 
-/* @fn is called with @data and the line, from 0, at a double click on a line of a list */
+/* @fn is called with @data and the line, from 0, at a double click on a line of a list, or at
+   Enter on it with nothing marked */
 void edit_text_window_on_activate (WEditWindow *win, void (*fn) (void *data, long line),
                                    void *data);
 /* Whether text of the window is marked */

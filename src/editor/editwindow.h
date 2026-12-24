@@ -137,6 +137,7 @@ struct WEditWindow
     // the scrollbars of the frame, widgets of the window; hidden while it is fullscreen
     WScrollBar *vbar;
     WScrollBar *hbar;
+    int hbar_from;  // the column of the horizontal one after a text on the frame; 0: of the class
 };
 
 /*** global variables defined in .c file *********************************************************/

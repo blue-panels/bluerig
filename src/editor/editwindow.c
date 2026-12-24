@@ -177,8 +177,8 @@ edit_window_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, voi
 /* --------------------------------------------------------------------------------------------- */
 /**
  * Put the scrollbars on the frame: the vertical one down the right side between the corners, the
- * horizontal one along the bottom from the column of the class to before the corner that resizes
- * the window.  A fullscreen window has no frame, and hides them.
+ * horizontal one along the bottom from the column of the class, or after the text there, to before
+ * the corner that resizes the window.  A fullscreen window has no frame, and hides them.
  */
 
 static void
@@ -196,7 +196,7 @@ edit_window_place_bars (WEditWindow *win)
     }
     if (win->hbar != NULL)
     {
-        const int x = win->klass->hbar_x;
+        const int x = MAX (win->klass->hbar_x, win->hbar_from);
         WRect br = { r->y + r->lines - 1, r->x + x, 1, MAX (1, r->cols - 2 - x) };
 
         widget_set_size_rect (WIDGET (win->hbar), &br);
