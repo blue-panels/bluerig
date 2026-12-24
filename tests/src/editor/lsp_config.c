@@ -300,18 +300,47 @@ test_command (void)
                         (char *) "${build_dir}/x:${build_dir}", (char *) "-j", NULL };
     char **expanded;
 
-    expanded = lsp_command_expand (command, "/b");
+    expanded = lsp_command_expand (command, "/b", NULL);
     g_assert_cmpuint (g_strv_length (expanded), ==, 4);
     g_assert_cmpstr (expanded[1], ==, "--compile-commands-dir=/b");
     g_assert_cmpstr (expanded[2], ==, "/b/x:/b");
     g_assert_cmpstr (expanded[3], ==, "-j");
     g_strfreev (expanded);
     // no build directory: the arguments that name it are left out
-    expanded = lsp_command_expand (command, NULL);
+    expanded = lsp_command_expand (command, NULL, NULL);
     g_assert_cmpuint (g_strv_length (expanded), ==, 2);
     g_assert_cmpstr (expanded[0], ==, "clangd");
     g_assert_cmpstr (expanded[1], ==, "-j");
     g_strfreev (expanded);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* ${cache_dir}: the cache of the server for the project, its directory named by the root */
+static void
+test_cache_dir (void)
+{
+    char *command[] = { (char *) "graphql-lsp", (char *) "--configDir", (char *) "${cache_dir}",
+                        NULL };
+    char **expanded;
+    char *dir, *sum, *expected;
+
+    g_setenv ("XDG_CACHE_HOME", "/c", TRUE);
+    dir = lsp_cache_dir ("graphql", "/home/u/shop");
+    sum = g_compute_checksum_for_string (G_CHECKSUM_SHA256, "/home/u/shop", -1);
+    sum[16] = '\0';
+    expected = g_strconcat (g_get_user_cache_dir (), "/bluerig/graphql/", sum, (char *) NULL);
+    g_assert_cmpstr (dir, ==, expected);
+    expanded = lsp_command_expand (command, NULL, dir);
+    g_assert_cmpuint (g_strv_length (expanded), ==, 3);
+    g_assert_cmpstr (expanded[2], ==, dir);
+    g_strfreev (expanded);
+    expanded = lsp_command_expand (command, NULL, NULL);
+    g_assert_cmpuint (g_strv_length (expanded), ==, 2);
+    g_strfreev (expanded);
+    g_free (expected);
+    g_free (sum);
+    g_free (dir);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -377,17 +406,19 @@ test_expand (void)
     g_setenv ("LSP_TEST_URI", "mongodb://u:p@h/", TRUE);
     g_unsetenv ("LSP_TEST_NONE");
     node = json_from_string ("{\"a\":\"${env:LSP_TEST_URI}\",\"b\":[\"${command_dir}/..\",1,null],"
-                             "\"c\":\"<${env:LSP_TEST_NONE}>\",\"d\":\"${other} $x\",\"e\":{}}",
+                             "\"c\":\"<${env:LSP_TEST_NONE}>\",\"d\":\"${other} $x\",\"e\":{},"
+                             "\"f\":\"${cache_dir}/schema.json\"}",
                              NULL);
-    expanded = lsp_config_expand (node, "/opt/m/bin");
+    expanded = lsp_config_expand (node, "/opt/m/bin", "/c/g/1");
     text = json_to_string (expanded, FALSE);
     g_assert_cmpstr (text, ==,
                      "{\"a\":\"mongodb://u:p@h/\",\"b\":[\"/opt/m/bin/..\",1,null],"
-                     "\"c\":\"<>\",\"d\":\"${other} $x\",\"e\":{}}");
+                     "\"c\":\"<>\",\"d\":\"${other} $x\",\"e\":{},"
+                     "\"f\":\"/c/g/1/schema.json\"}");
     g_free (text);
     json_node_unref (expanded);
     json_node_unref (node);
-    g_assert_null (lsp_config_expand (NULL, NULL));
+    g_assert_null (lsp_config_expand (NULL, NULL, NULL));
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -404,6 +435,7 @@ main (int argc, char **argv)
     g_test_add_func ("/lsp/config-load", test_load);
     g_test_add_func ("/lsp/config-root", test_root);
     g_test_add_func ("/lsp/config-command", test_command);
+    g_test_add_func ("/lsp/config-cache-dir", test_cache_dir);
     g_test_add_func ("/lsp/config-startup", test_startup);
     g_test_add_func ("/lsp/config-expand", test_expand);
     result = g_test_run ();

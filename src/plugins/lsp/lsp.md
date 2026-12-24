@@ -134,7 +134,7 @@ settings dialog writes it.
 | autostart | ide (the default, only with -D and -Q), always or never |
 | completion_on_trigger | Completion by itself as you type a word and after the sequences of the server: ide (the default), always or never |
 | completion_on_arguments | Completion list after ( and ,: never (the default), ide or always |
-| command | Program and arguments; ${build_dir} is the build directory of the project |
+| command | Program and arguments; ${build_dir} is the build directory of the project, ${cache_dir} the cache directory of the server for the project |
 | extensions | Ends of file names and their language |
 | root_markers | Files that mark the root of the project |
 | single_file | Serve files out of a project; true by default |
@@ -146,6 +146,13 @@ settings dialog writes it.
 | requests | Own requests after the start: method and params |
 | words | More words for the completion list |
 | ascii_text | sql: replace non-ASCII characters with an underscore |
+
+*autostart* and *completion_on_trigger* in a server replace the common
+values for its files.
+
+*${cache_dir}* is *~/.cache/bluerig/id/* and the first 16 hex digits of the
+SHA-256 of the root of the project. It is made when the server starts,
+readable by the user alone.
 
 *ascii_text* is for a server that loses its place after non-ASCII
 characters, such as *postgres-language-server* 0.28.
