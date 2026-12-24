@@ -99,10 +99,16 @@
 #define EDITOR_BOOKMARK_FOUND_COLOR mc_skin_color__cache[59]
 
 /* The terminal */
-#define MCTERM_NORMAL_COLOR       mc_skin_color__cache[60]
-#define MCTERM_SELECTED_COLOR     mc_skin_color__cache[61]
+#define MCTERM_NORMAL_COLOR   mc_skin_color__cache[60]
+#define MCTERM_SELECTED_COLOR mc_skin_color__cache[61]
 
-#define MC_SKIN_COLOR_CACHE_COUNT 62
+/* the input fields of several lines */
+#define CORE_TEXTAREA_COLOR           mc_skin_color__cache[62]
+#define CORE_TEXTAREA_UNCHANGED_COLOR mc_skin_color__cache[63]
+#define CORE_TEXTAREA_MARK_COLOR      mc_skin_color__cache[64]
+#define CORE_TEXTAREA_HINT_COLOR      mc_skin_color__cache[65]
+
+#define MC_SKIN_COLOR_CACHE_COUNT     66
 
 /*** enums ***************************************************************************************/
 

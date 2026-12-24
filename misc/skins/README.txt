@@ -58,6 +58,12 @@ applies individually to each of these three properties.
         inputunchanged
             Input text before first modification or cursor movement
 
+        textarea, textareaunchanged, textareamark, textareahint
+            The same for the input fields of several lines: the text, the text
+            of a field without the focus, the selected text, the hint of an
+            empty field. A skin that does not name one of them gets input,
+            inputunchanged, inputmark or inputunchanged
+
         disabled
             Disabled UI elements, e.g. in some Options dialogs
 
