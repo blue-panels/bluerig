@@ -36,8 +36,18 @@
  *
  *  The service "rest-ui", a{sv}:
  *
- *    open          make the windows, or show them; the script hears "open" with the directory
- *    set_tree      rows, a list of { id, parent, label, method }; title
+ *    open          make the windows, or show them; the script hears "open" with the directory.
+ *                  dir: the directory of the collections, else that of bluerig -R or the
+ *                  current one; request false: the collections and the response without the
+ *                  window of the request, for a file of GraphQL edited in the editor
+ *    mark_lines    path, first, last: the lines of the operation of GraphQL of the cursor marked in
+ *                  the gutter of the file, those marked before not; first 0: none, but the
+ *                  gutter is there
+ *    select_row    id: the cursor of the collections on that row, marked as the one shown
+ *    set_tree      rows, a list of { id, parent, label, method, in_file, open }; title.  A row
+ *                  open is opened, whether it was before or not.  A row in_file
+ *                  is of a file the editor edits, a definition of GraphQL: Enter on it is "file",
+ *                  the window of the request stays where it is
  *    set_request   the request, as rest_window_set_request () takes it; params, headers and form
  *                  lists of { on, name, value }; unsaved: its file has it otherwise
  *    leave         -> answer: another request is about to be shown.  "clean", nothing to save; else
@@ -51,11 +61,13 @@
  *    focused       -> focused: whether a window of the client has the focus
  *    copy          text: into the clipboard
  *    clipboard     -> text of the clipboard, empty when it is none or not UTF-8
- *    show_file     path, line: a line of a file in its window
+ *    show_file     path, line, column: a line of a file in its window, the cursor on the column
+ *                  (bytes into the line, from 1) when it is given
  *
- *  Signal "event", what and the rest by what: open (dir), close, send (request), save
- *  (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command of curl
- *  pasted in the URL).
+ *  Signal "event", what and the rest by what: open (dir), close, send (request),
+ *  save (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command
+ *  of curl pasted in the URL), graphql_window (id: collections, chosen in the menu
+ *  Window and not open).
  *
  *  F4 in a field of several lines of the request puts its text in a file of a directory of its
  *  own and opens that file in the editor: the field is read only while the file is open, and
@@ -84,6 +96,7 @@
 #include "lib/mctree/mctree-view.h"
 
 #include "src/editor/editwidget.h"
+#include "src/editor/editdock.h"
 #include "src/editor/edittree.h"
 
 #include "rest-window.h"
@@ -104,6 +117,7 @@ typedef struct
 {
     char *id;
     char *method;
+    gboolean in_file;  // a definition of GraphQL, edited in its file
 } rest_node_t;
 
 /* A field in the editor: its file, the field */
@@ -136,12 +150,25 @@ typedef struct
     gint ticker_stop;
     int tick_pipe[2];
     char *shown_id;  // of the request in the window of the request: the cursor of the tree on it
+    gboolean graphql_kinds;  // the windows of GraphQL are in the menu Window
+    char *dir;               // of the collections, given by open; NULL: that of bluerig -R
+    int op_mark;             // the kind of mark of the lines of an operation of GraphQL; -1: none
+    char *marked;            // the file with those marks
+    gboolean gutter;         // asked for, for the marks to come
 } rest_t;
+
+/* The mark of the lines of the operation of GraphQL of the cursor: a bar in the gutter, U+2503 in
+   a terminal of UTF-8 */
+static const mc_ep_marker_kind_t rest_op_mark = {
+    "rest.operation", "operation-char", "\xe2\x94\x83", "|", "operation", NULL, NULL, 1,
+    "brightblue"
+};
 
 /*** forward declarations (file scope functions) *************************************************/
 
 const mc_editor_plugin_t *mc_editor_plugin_register (void);
 static void rest_tree_follow (rest_t *r);
+static void rest_open (rest_t *r);
 
 /*** file scope variables ************************************************************************/
 
@@ -387,8 +414,15 @@ rest_method_color (const char *method)
 
     if (method == NULL)
         return EDITOR_NORMAL_COLOR;
-    if (strcmp (method, "GET") == 0)
+    // the operations and the fragments of GraphQL, by their first letters
+    if (strcmp (method, "GET") == 0 || strcmp (method, "Q") == 0)
         fg = "brightgreen";
+    else if (strcmp (method, "M") == 0)
+        fg = "yellow";
+    else if (strcmp (method, "S") == 0)
+        fg = "brightmagenta";
+    else if (strcmp (method, "F") == 0)
+        fg = "lightgray";
     else if (strcmp (method, "POST") == 0)
         fg = "yellow";
     else if (strcmp (method, "PUT") == 0)
@@ -707,8 +741,17 @@ rest_tree_activate (edit_tree_t *tree, mctree_node_t *node)
     rest_t *r = (rest_t *) tree->data;
     const rest_node_t *n = (const rest_node_t *) node->data;
 
-    if (n == NULL || n->method == NULL)
+    if (n == NULL || (n->method == NULL && !n->in_file))
         return FALSE;  // a file or a folder opens and closes
+    if (n->in_file)
+    {
+        rest_emit (r, "file", n->id, NULL);
+        return TRUE;
+    }
+    // the collections without the window of the request, opened for a file of GraphQL: the
+    // window comes, then the request chosen goes into it
+    if (r->request == NULL)
+        rest_open (r);
     rest_emit (r, "tree", n->id, NULL);
     if (r->request != NULL)
         r->host->window_show (r->host, r->request);
@@ -739,6 +782,9 @@ rest_tree_key (edit_tree_t *tree, mctree_node_t *node, int key)
     case KEY_F (6):
         rest_emit (r, "env", NULL, NULL);
         return TRUE;
+    case KEY_F (7):
+        rest_emit (r, "new_collection", NULL, NULL);
+        return TRUE;
     case KEY_F (8):
     case KEY_DC:
         if (n != NULL && n->method != NULL)
@@ -758,6 +804,7 @@ rest_tree_buttonbar (edit_tree_t *tree, WButtonBar *bb)
     buttonbar_set_label (bb, 3, _ ("New"), NULL, NULL);
     buttonbar_set_label (bb, 4, _ ("Edit"), NULL, NULL);
     buttonbar_set_label (bb, 6, _ ("Env"), NULL, NULL);
+    buttonbar_set_label (bb, 7, _ ("NewCol"), NULL, NULL);
     buttonbar_set_label (bb, 8, _ ("Delete"), NULL, NULL);
 }
 
@@ -805,25 +852,29 @@ static const edit_tree_ops_t rest_tree_ops = {
 static char *
 rest_dir (const rest_t *r)
 {
-    const char *dir =
-        r->host->startup_option != NULL ? r->host->startup_option (r->host, "rest") : NULL;
+    const char *dir = r->dir;
+
+    if (dir == NULL && r->host->startup_option != NULL)
+        dir = r->host->startup_option (r->host, "rest");
 
     return dir != NULL ? g_strdup (dir) : g_get_current_dir ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* The windows, made the first time: the request where the files are, the collections at the
-   right; the script told */
+/* The windows, made the first time: the request where the files are (@with_request), the
+   collections at the right; the script told */
 static void
-rest_open (rest_t *r)
+rest_open_windows (rest_t *r, gboolean with_request)
 {
     mc_editor_host_t *host = r->host;
     gboolean made = FALSE;
     WRect area;
+    // without the window of the request the file stays in front, with the focus
+    void *front = with_request || host->window_current == NULL ? NULL : host->window_current (host);
 
     host->window_area (host, &area);
-    if (r->request == NULL)
+    if (r->request == NULL && with_request)
     {
         r->request = rest_window_new (&area);
         r->request->event = rest_request_event;
@@ -852,10 +903,16 @@ rest_open (rest_t *r)
         host->window_add (host, r->tree);
         host->window_dock_right (host, r->tree,
                                  CLAMP (area.cols * REST_TREE_SIZE / 100, 24, area.cols / 2));
+        // the collections alone are made: the script is told as for the window of the request
+        if (r->request == NULL)
+            made = TRUE;
     }
-    host->window_show (host, r->request);
+    if (front != NULL)
+        host->window_show (host, front);
+    else if (r->request != NULL)
+        host->window_show (host, r->request);
     // the URL first, once the window is on the screen and its group can give the focus
-    if (made)
+    if (made && r->request != NULL && with_request)
         widget_select (WIDGET (r->request->url));
     if (made)
     {
@@ -868,6 +925,14 @@ rest_open (rest_t *r)
         host->service_emit (host, REST_SERVICE, "event", g_variant_dict_end (&dict));
         g_free (dir);
     }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_open (rest_t *r)
+{
+    rest_open_windows (r, TRUE);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -940,6 +1005,78 @@ static const mc_ep_window_kind_t rest_request_kind = {
 };
 
 /* --------------------------------------------------------------------------------------------- */
+/* The windows of GraphQL in the menu Window, from the first file of it on: the script opens them,
+   it knows the file */
+static mc_ep_window_state_t
+rest_window_state (const rest_t *r, const void *window)
+{
+    if (window == NULL)
+        return MC_EP_WINDOW_CLOSED;
+    return r->host->window_current (r->host) == window ? MC_EP_WINDOW_FOCUSED : MC_EP_WINDOW_OPEN;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The windows by the name the script has for them */
+static void *
+rest_window_of (const rest_t *r, const char *name)
+{
+    return strcmp (name, "collections") == 0 ? r->tree : NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_window_show (rest_t *r, const char *name)
+{
+    if (rest_window_of (r, name) == NULL)
+        rest_emit (r, "graphql_window", name, NULL);
+    // it has not come: told why
+    if (rest_window_of (r, name) != NULL)
+        r->host->window_show (r->host, rest_window_of (r, name));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+#define REST_WINDOW_KIND(id, name_, label_)                                                        \
+    static mc_ep_window_state_t rest_##id##_state (void *data)                                     \
+    {                                                                                              \
+        return rest_window_state ((rest_t *) data, rest_window_of ((rest_t *) data, name_));       \
+    }                                                                                              \
+    static void rest_##id##_show (void *data) { rest_window_show ((rest_t *) data, name_); }       \
+    static void rest_##id##_close (void *data)                                                     \
+    {                                                                                              \
+        rest_t *r = (rest_t *) data;                                                               \
+                                                                                                   \
+        (void) r->host->window_close (r->host, rest_window_of (r, name_));                         \
+    }                                                                                              \
+    static void *rest_##id##_window (void *data)                                                   \
+    {                                                                                              \
+        return rest_window_of ((rest_t *) data, name_);                                            \
+    }                                                                                              \
+    static const mc_ep_window_kind_t rest_##id##_kind = {                                          \
+        .name = "rest." name_,                                                                     \
+        .label = label_,                                                                           \
+        .state = rest_##id##_state,                                                                \
+        .show = rest_##id##_show,                                                                  \
+        .close = rest_##id##_close,                                                                \
+        .window = rest_##id##_window,                                                              \
+    };
+
+REST_WINDOW_KIND (collections, "collections", N_ ("C&ollections"))
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_graphql_kinds (rest_t *r)
+{
+    if (r->graphql_kinds)
+        return;
+    r->graphql_kinds = TRUE;
+    r->host->window_kind (r->host, &rest_collections_kind, r);
+}
+
+/* --------------------------------------------------------------------------------------------- */
 /* The service */
 /* --------------------------------------------------------------------------------------------- */
 
@@ -967,7 +1104,6 @@ rest_tree_follow (rest_t *r)
 }
 
 /* --------------------------------------------------------------------------------------------- */
-
 static GVariant *
 rest_set_request (rest_t *r, GVariant *args)
 {
@@ -1062,6 +1198,8 @@ rest_set_tree (rest_t *r, GVariant *args)
         {
             GVariant *d = rest_unbox (item);
             char *id = NULL, *parent = NULL, *label = NULL, *method = NULL;
+            gboolean in_file = FALSE;
+            gboolean opened = FALSE;
 
             if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
             {
@@ -1069,6 +1207,8 @@ rest_set_tree (rest_t *r, GVariant *args)
                 parent = rest_dup_string (d, "parent");
                 label = rest_dup_string (d, "label");
                 method = rest_dup_string (d, "method");
+                (void) g_variant_lookup (d, "in_file", "b", &in_file);
+                (void) g_variant_lookup (d, "open", "b", &opened);
             }
             if (id != NULL && label != NULL)
             {
@@ -1076,14 +1216,16 @@ rest_set_tree (rest_t *r, GVariant *args)
                     parent != NULL && *parent != '\0' ? g_hash_table_lookup (by_id, parent) : NULL;
                 mctree_node_t *node = mctree_model_add_node (
                     r->model, p != NULL ? p : r->model->root,
-                    method != NULL && *method != '\0' ? MCTREE_NODE_SCALAR : MCTREE_NODE_OBJECT,
+                    (method != NULL && *method != '\0') || in_file ? MCTREE_NODE_SCALAR
+                                                                   : MCTREE_NODE_OBJECT,
                     label, NULL);
                 rest_node_t *n = g_new0 (rest_node_t, 1);
 
                 n->id = g_strdup (id);
                 n->method = method != NULL && *method != '\0' ? g_strdup (method) : NULL;
+                n->in_file = in_file;
                 mctree_node_set_data (node, n, rest_node_free);
-                node->expanded = open == NULL || g_hash_table_contains (open, id);
+                node->expanded = opened || open == NULL || g_hash_table_contains (open, id);
                 g_hash_table_insert (by_id, n->id, node);
             }
             g_free (id);
@@ -1119,6 +1261,60 @@ rest_set_tree (rest_t *r, GVariant *args)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The lines of the operation of GraphQL of the cursor, marked in the gutter of its file */
+static void
+rest_gutter_on (void *data)
+{
+    rest_t *r = (rest_t *) data;
+
+    // the lines marked since stay
+    if (r->marked == NULL)
+        r->host->clear_markers (r->host, NULL, r->op_mark);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_mark_lines (rest_t *r, GVariant *args)
+{
+    const char *path = NULL;
+    gint64 first = 0, last = 0;
+    long line;
+
+    if (r->op_mark < 0 || r->host->set_marker == NULL || r->host->clear_markers == NULL)
+        return rest_answer_empty ();
+    (void) g_variant_lookup (args, "path", "&s", &path);
+    (void) g_variant_lookup (args, "first", "x", &first);
+    (void) g_variant_lookup (args, "last", "x", &last);
+    if (r->marked != NULL)
+    {
+        r->host->clear_markers (r->host, r->marked, r->op_mark);
+        g_free (r->marked);
+        r->marked = NULL;
+    }
+    if (path == NULL)
+        return rest_answer_empty ();
+    if (first <= 0 || last < first)
+    {
+        // the first mark turns the gutter on and moves the text: at the opening of the file, with a
+        // mark gone at once, and not under the mouse of the user
+        if (!r->gutter && r->host->call_later != NULL)
+        {
+            r->host->set_marker (r->host, path, 1, r->op_mark, TRUE);
+            r->host->call_later (r->host, rest_gutter_on, r);
+        }
+        r->gutter = TRUE;
+        return rest_answer_empty ();
+    }
+    r->gutter = TRUE;
+    for (line = (long) first; line <= (long) last; line++)
+        r->host->set_marker (r->host, path, line, r->op_mark, TRUE);
+    r->marked = g_strdup (path);
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 rest_call (void *data, const char *method, GVariant *args, GError **error)
 {
@@ -1126,7 +1322,33 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
 
     if (strcmp (method, "open") == 0)
     {
-        rest_open (r);
+        const char *dir = NULL;
+        gboolean with_request = TRUE;
+
+        if (args != NULL && g_variant_lookup (args, "dir", "&s", &dir))
+        {
+            g_free (r->dir);
+            r->dir = g_strdup (dir);
+        }
+        if (args != NULL)
+            (void) g_variant_lookup (args, "request", "b", &with_request);
+        if (!with_request)
+            rest_graphql_kinds (r);
+        rest_open_windows (r, with_request);
+        return rest_answer_empty ();
+    }
+    if (args != NULL && strcmp (method, "mark_lines") == 0)
+        return rest_mark_lines (r, args);
+    if (args != NULL && strcmp (method, "select_row") == 0)
+    {
+        const char *id = NULL;
+
+        if (g_variant_lookup (args, "id", "&s", &id))
+        {
+            g_free (r->shown_id);
+            r->shown_id = g_strdup (id);
+            rest_tree_follow (r);
+        }
         return rest_answer_empty ();
     }
     if (args != NULL && strcmp (method, "busy") == 0)
@@ -1200,11 +1422,18 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     {
         const char *path = NULL;
         gint64 line = 1;
+        gint64 column = 0;
 
-        if (g_variant_lookup (args, "path", "&s", &path) && r->host->show_location != NULL)
+        if (g_variant_lookup (args, "path", "&s", &path))
         {
             (void) g_variant_lookup (args, "line", "x", &line);
-            (void) r->host->show_location (r->host, path, (long) MAX (line, 1));
+            (void) g_variant_lookup (args, "column", "x", &column);
+            // a column, bytes into the line from 1, where the host can put the cursor on it
+            if (column > 0 && r->host->show_location_at != NULL)
+                (void) r->host->show_location_at (r->host, path, (long) MAX (line, 1),
+                                                  (long) column - 1, 0);
+            else if (r->host->show_location != NULL)
+                (void) r->host->show_location (r->host, path, (long) MAX (line, 1));
         }
         return rest_answer_empty ();
     }
@@ -1293,6 +1522,7 @@ rest_plugin_open (mc_editor_host_t *host, void *editor_dialog)
     r->host = host;
     r->edits = g_ptr_array_new_with_free_func (rest_edit_free);
     r->tick_pipe[0] = r->tick_pipe[1] = -1;
+    r->op_mark = host->marker_kind != NULL ? host->marker_kind (host, &rest_op_mark) : -1;
     if (!host->service_register (host, REST_SERVICE, rest_call, r, &error))
     {
         g_error_free (error);
@@ -1329,6 +1559,8 @@ rest_plugin_close (void *plugin_data)
     g_free (r->body_name);
     g_free (r->body_text);
     g_free (r->shown_id);
+    g_free (r->dir);
+    g_free (r->marked);
     g_free (r);
 }
 
@@ -1340,7 +1572,8 @@ rest_plugin_event (void *plugin_data, void *edit, int event_id, void *payload)
     (void) edit;
     if (event_id == MC_EP_EVENT_FILE_SAVED && payload != NULL)
         rest_edit_saved ((rest_t *) plugin_data, (const char *) payload);
-    return MC_EPR_OK;
+    // not taken: a definition or the uses of a name, offered to the plugins, are for the others
+    return MC_EPR_NOT_SUPPORTED;
 }
 
 /* --------------------------------------------------------------------------------------------- */

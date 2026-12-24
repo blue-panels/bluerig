@@ -1767,38 +1767,56 @@ START_TEST (test_lua_render_json_view)
 }
 END_TEST
 
-/* The reading of .http files by the REST client: tests/lib/lua-checks/httpfile.lua over the
-   lib/ of rest, as it ships */
-START_TEST (test_lua_rest_httpfile)
+/* A check of the REST client, tests/lib/lua-checks/@name.lua, run over the lib/ of rest, as it
+   ships */
+static void
+run_rest_check (const char *name)
 {
     char *source = g_build_filename (TEST_LUA_SCRIPTS_DIR, "rest", "lib", (char *) NULL);
-    char *root = g_build_filename (user_scripts_dir, "httpfile-check", (char *) NULL);
+    char *id = g_strdup_printf ("%s-check", name);
+    char *root = g_build_filename (user_scripts_dir, id, (char *) NULL);
     char *lib = g_build_filename (root, "lib", (char *) NULL);
     char *ini_path = g_build_filename (root, "lua.ini", (char *) NULL);
     char *entry_path = g_build_filename (root, "init.lua", (char *) NULL);
+    char *check_path = g_strdup_printf ("%s/%s.lua", TEST_LUA_CHECKS_DIR, name);
+    char *ini =
+        g_strdup_printf ("[Lua]\nid=%s\napi_version=1\nname=%s check\nentry=init.lua\n", id, name);
     char *check = NULL;
 
     copy_script_tree (source, lib);
     // checks reads JSON with the shared modules
     copy_script_tree (TEST_LUA_MODULES_DIR, user_modules_dir);
-    ck_assert (g_file_get_contents (TEST_LUA_CHECKS_DIR "/httpfile.lua", &check, NULL, NULL));
-    write_file (ini_path,
-                "[Lua]\nid=httpfile-check\napi_version=1\nname=httpfile check\nentry=init.lua\n");
+    ck_assert (g_file_get_contents (check_path, &check, NULL, NULL));
+    write_file (ini_path, ini);
     write_file (entry_path, check);
 
     ck_assert_msg (mc_runtime_plugins_load (&error), "Failed to load runtime: %s",
                    error != NULL ? error->message : "unknown error");
-    ck_assert_msg (runtime_error_count == 0, "the reading of .http failed: %s / %s",
+    ck_assert_msg (runtime_error_count == 0, "the check %s failed: %s / %s", name,
                    runtime_error_summary != NULL ? runtime_error_summary : "",
                    runtime_error_details != NULL ? runtime_error_details : "");
 
     g_free (check);
+    g_free (ini);
+    g_free (check_path);
     g_free (entry_path);
     g_free (ini_path);
     g_free (lib);
     g_free (root);
+    g_free (id);
     g_free (source);
 }
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The reading of .http files by the REST client */
+START_TEST (test_lua_rest_httpfile) { run_rest_check ("httpfile"); }
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The reading of .graphql files by the REST client */
+START_TEST (test_lua_rest_gqlfile) { run_rest_check ("gqlfile"); }
 END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
@@ -2428,6 +2446,7 @@ main (void)
     tcase_add_test (tc_core, test_lua_render_json_view);
     tcase_add_test (tc_core, test_lua_render_xml_view);
     tcase_add_test (tc_core, test_lua_rest_httpfile);
+    tcase_add_test (tc_core, test_lua_rest_gqlfile);
     tcase_add_test (tc_core, test_lua_package_settings_are_shown_on_request);
     tcase_add_test (tc_core, test_lua_runtime_loads_the_shipped_editor_scripts);
 

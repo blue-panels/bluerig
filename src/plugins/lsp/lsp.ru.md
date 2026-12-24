@@ -157,8 +157,14 @@ Settings записывает в *~/.config/bluerig/lsp.json* только то,
 например *postgres-language-server* 0.28.
 
 В *requests* *${env:NAME}* - это переменная окружения, *${command_dir}* -
-каталог программы сервера.
+каталог программы сервера. В *initialization_options* работает
+*${cache_dir}*.
 
 Сервер *mongolsp* дополняет запросы MongoDB в *bluerig -Q*. Это сервер
 расширения MongoDB для VS Code (<https://github.com/blue-panels/mongolsp>),
 он должен быть в PATH; строку подключения он получает из *MC_MONGO_URI*.
+
+Сервер *gqlls* (<https://github.com/blue-panels/gqlls>) проверяет и дополняет
+запросы в файлах *.graphql* и *.gql* по схеме, которую прочитал REST-клиент
+(GraphQL > Update schema...); он запускается сам и перечитывает схему, не
+перезапускаясь. Это одна программа без node, она должна быть в PATH.

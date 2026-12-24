@@ -25,8 +25,17 @@
 -- http-hooks.lua beside the file, once the user has read and trusted it,
 -- runs before each request and after its response (lib/hooks.lua tells
 -- how); a change of it asks again.
+--
+-- F5 in a .graphql or .gql file sends the operation under the cursor, or
+-- the one selected, as a request of GraphQL: POST to the "# @endpoint" of
+-- the head of the file, with its "# @header" lines, the operation and the
+-- fragments it needs, of the file and of the .graphql files beside it
+-- (lib/gqlfile.lua tells the files).  The errors of the response are listed in
+-- a window of their own: Enter on one goes to its place in the file.
 
 local httpfile = require("httpfile")
+local gqlfile = require("gqlfile")
+local jsonparse = require("jsonparse")
 local checks = require("checks")
 local importers = require("importers")
 local hooks = require("hooks")
@@ -56,6 +65,8 @@ local current = nil   -- { id, label, dir, request, path }: the request that run
 local shown = nil     -- { id, label, dir, result, body, verdicts }: the response in the window
 local view = 1        -- the index in VIEWS
 local window = nil    -- the id of the window of the viewer with the response
+local errors_window = nil  -- the id of the window of the errors of a response of GraphQL
+local listed = {}     -- the errors of that window, by its lines from 1: { path, line, column }
 local report = nil    -- the id of the window of the report of a run
 local values = {}     -- the values the user gave for {{name}}
 local given = {}      -- the values given on by ">> name = ..." of the requests before
@@ -66,6 +77,8 @@ local warned = {}     -- the files of secrets told to be in git
 local run = nil       -- { queue, file, dir, path, results }: the requests of a file, in turn
 local last_run = nil  -- the run that ended last, for its report in JUnit
 local history_file = nil
+-- The rows of the tab History that are operations of GraphQL, by their number
+local history_shown = {}
 local trust_file = nil  -- the hooks trusted: their hash and directory
 local loaded_hooks = {} -- the hooks loaded, by the hash of their file
 
@@ -73,6 +86,10 @@ local loaded_hooks = {} -- the hooks loaded, by the hash of their file
 
 local function is_http_file(path)
     return path ~= nil and (path:match("%.http$") or path:match("%.rest$")) ~= nil
+end
+
+local function is_graphql_file(path)
+    return path ~= nil and (path:match("%.graphql$") or path:match("%.gql$")) ~= nil
 end
 
 local function open_session()
@@ -636,24 +653,27 @@ local function prepare(file, request, dir, path, opts)
         return secrets[key]
     end
     local vars = {}
-    if environment ~= nil then
+    -- the environment chosen, else the one the file names, "# @env" of a .graphql file
+    local chosen = environment or request.environment
+    if chosen ~= nil then
         local envs, eerr = environments_of(dir)
         if envs == nil then
             return nil, eerr
         end
-        vars = envs[environment]
-        if vars == nil and environment_dir ~= nil and environment_dir ~= dir and path ~= nil then
+        vars = envs[chosen]
+        if vars == nil and environment ~= nil and environment_dir ~= nil
+            and environment_dir ~= dir and path ~= nil then
             local location = http:call("file_info", { path = path, root = environment_dir })
             if location ~= nil and location.inside then
                 envs, eerr = environments_of(environment_dir)
                 if envs == nil then
                     return nil, eerr
                 end
-                vars = envs[environment]
+                vars = envs[chosen]
             end
         end
         if vars == nil then
-            return nil, "no environment " .. environment .. " beside the file"
+            return nil, "no environment " .. chosen .. " beside the file"
         end
     end
     local typed = values
@@ -872,6 +892,292 @@ local function send(editor)
 end
 
 ------------------------------------------------------------------------
+-- GraphQL
+
+-- The .graphql and .gql files of dir and of its directories one level down,
+-- but skip
+local function graphql_files(dir, skip)
+    local r = mc.process.run {
+        command = "find -H '" .. dir:gsub("'", "'\\''") .. "' -maxdepth 2 -type f"
+            .. " \\( -name '*.graphql' -o -name '*.gql' \\) 2>/dev/null | LC_ALL=C sort",
+        max_output = 256 * 1024,
+    }
+    local files = {}
+    for path in ((r ~= nil and r.stdout) or ""):gmatch("[^\n]+") do
+        if path ~= skip then
+            local text = read_text(path)
+            -- a file that does not read gives no fragments: the language server tells of it
+            local parsed = text ~= nil and gqlfile.parse(text) or nil
+            if parsed ~= nil then
+                files[#files + 1] = { path = path, parsed = parsed }
+            end
+        end
+    end
+    return files
+end
+
+-- The line and the column, from 1, of the byte offset of text, from 1
+local function place_of(text, offset)
+    local line, bol = 1, 1
+    for pos in text:sub(1, offset - 1):gmatch("()\n") do
+        line = line + 1
+        bol = pos + 1
+    end
+    return line, offset - bol + 1
+end
+
+-- The operation of the editor of a .graphql file to send: the one selected,
+-- else the one under the cursor.  Returns the file and the request for start(),
+-- the hooks of its scripts, and what to keep for its errors; nil and a
+-- message when it cannot go.
+local function graphql_of(editor)
+    local text, terr = editor:text()
+    if text == nil then
+        return nil, tostring(terr)
+    end
+    local parsed, perr = gqlfile.parse(text)
+    if parsed == nil then
+        return nil, string.format("Line %d: %s", perr.line, perr.message)
+    end
+    local path = editor:path()
+    local op, op_text, why
+    local sel = editor:selection()
+    if sel ~= nil and sel.kind == "linear" and sel.text ~= nil and sel.text:match("%S")
+        and sel.ranges ~= nil and sel.ranges[1] ~= nil then
+        local from = sel.ranges[1].from + 1
+        local line, col = place_of(text, from)
+        local part, serr = gqlfile.parse(sel.text, { line = line, col = col })
+        if part == nil then
+            return nil, string.format("Line %d: %s", serr.line, serr.message)
+        end
+        op, why = gqlfile.selected(part)
+        op_text = part.text
+    else
+        local offset = sel ~= nil and sel.cursor ~= nil and (sel.cursor.offset + 1) or 1
+        op, why = gqlfile.at(parsed, offset)
+        op_text = text
+    end
+    if op == nil then
+        return nil, why
+    end
+    if op.kind == "subscription" then
+        return nil, "Subscriptions are not supported yet"
+    end
+    local path = editor:path()
+    -- the scripts are those of the operation in the file
+    for _, d in ipairs(parsed.defs) do
+        if op_text ~= text and d.kind == op.kind and d.name == op.name and d.line == op.line then
+            op.pre, op.post = d.pre, d.post
+        end
+    end
+
+    local files = { { path = path, parsed = parsed } }
+    for _, f in ipairs(graphql_files(dir_of(path), path)) do
+        files[#files + 1] = f
+    end
+    local frags, ferr = gqlfile.fragments(files)
+    if frags == nil then
+        return nil, ferr
+    end
+    local needed, cerr = gqlfile.closure(op, frags)
+    if needed == nil then
+        return nil, cerr
+    end
+    local sent = gqlfile.query(op, op_text, path, needed)
+    local file, request = gqlfile.request(parsed.head, op, sent)
+    if file == nil then
+        return nil, request
+    end
+    request.environment = parsed.head.env
+    local extra, herr = request_hooks(path, request, { pre = op.pre, post = op.post })
+    if herr ~= nil then
+        return nil, herr
+    end
+    return file, request, extra, { sent = sent, name = op.name or "(anonymous)", kind = op.kind,
+                                   operation = op.name or "" }
+end
+
+-- The file of GraphQL of the cursor, read when its text changes: the
+-- lines of its definition marked in the gutter, its row in the tree
+local followed = { path = nil, text = nil, parsed = nil, def = nil, editor = nil }
+
+local function send_graphql(editor)
+    local path = editor:path()
+    local file, request, extra, graphql = graphql_of(editor)
+    if file == nil then
+        mc.ui.message(TITLE, request)
+        return
+    end
+    local started, err = start(file, request, dir_of(path), path, extra)
+    if started == nil then
+        if err ~= nil then
+            mc.ui.message(TITLE, err)
+        end
+        return
+    end
+    started.graphql = graphql
+    -- the windows of the REST client show the response when they are open
+    started.ui = ui.is_open()
+    current = started
+    if started.ui then
+        ui.busy(true)
+    end
+    mc.ui.status(TITLE .. ": " .. graphql.name .. "    F5 cancels")
+end
+
+-- The errors of a response of GraphQL: decoded from its body, each with its
+-- place in the files; nil when the body has none or is no JSON
+local function graphql_errors(done, body)
+    if body == nil or done.graphql == nil then
+        return nil
+    end
+    local roots = jsonparse.parse(body)
+    if roots == nil or roots[1] == nil then
+        return nil
+    end
+    local errs = gqlfile.errors(checks.value_of(roots[1]))
+    if errs == nil then
+        return nil
+    end
+    for _, e in ipairs(errs) do
+        local l = e.locations[1]
+        if l ~= nil then
+            e.place = gqlfile.locate(done.graphql.sent, l.line, l.column)
+        end
+    end
+    return errs
+end
+
+-- The errors in their window, at the bottom with the tabs of the response;
+-- the window goes when there are none
+local function show_errors(errs)
+    listed = {}
+    if errs == nil or #errs == 0 then
+        if errors_window ~= nil then
+            viewer:call("close", { id = errors_window })
+            errors_window = nil
+        end
+        return
+    end
+    local lines = {}
+    for i, e in ipairs(errs) do
+        local where = "-"
+        if e.place ~= nil then
+            where = string.format("%s:%d:%d", (e.place.path or "?"):match("[^/]*$"), e.place.line,
+                e.place.column)
+        end
+        lines[i] = where .. "  " .. e.message:gsub("[\r\n]+", " ")
+            .. (e.path ~= nil and ("  (" .. e.path .. ")") or "")
+        listed[i] = e.place
+    end
+    local title = string.format("Errors (%d)", #errs)
+    local text = table.concat(lines, "\n") .. "\n"
+    if errors_window ~= nil then
+        local ok = viewer:call("set_text", { id = errors_window, text = text, cursorline = true })
+        if ok ~= nil then
+            viewer:call("set_title", { id = errors_window, title = title })
+            viewer:call("move_to", { id = errors_window, line = 0 })
+            return
+        end
+        errors_window = nil
+    end
+    local r = viewer:call("open", { title = title, text = text, place = "bottom", size = 30,
+                                    focus = false, cursorline = true })
+    errors_window = r ~= nil and r.id or nil
+end
+
+local function follow_cursor(editor, path)
+    local text = editor:text()
+    if text == nil then
+        return
+    end
+    if followed.path ~= path or followed.text ~= text then
+        local parsed = gqlfile.parse(text)
+        -- a text being typed that does not read keeps the definitions read last
+        if parsed == nil and followed.path == path then
+            parsed = followed.parsed
+        end
+        followed.path, followed.text, followed.parsed = path, text, parsed
+        ui.follow_text(path, text, gqlfile.parse(text))
+    end
+    local parsed = followed.parsed
+    local sel = editor:selection()
+    local offset = sel ~= nil and sel.cursor ~= nil and (sel.cursor.offset + 1) or nil
+    local d = nil
+    if parsed ~= nil and offset ~= nil then
+        for _, def in ipairs(parsed.defs) do
+            if def.kind ~= "schema" and offset >= def.s and offset <= (def.tail or def.e) then
+                d = def
+            end
+        end
+    end
+    followed.editor = editor
+    if d == followed.def then
+        return
+    end
+    followed.def = d
+    if d == nil then
+        rest_ui:call("mark_lines", { path = path, first = 0, last = 0 })
+        return
+    end
+    rest_ui:call("mark_lines", { path = path, first = d.line, last = d.tail_line or d.last })
+    ui.select_definition(path, parsed, d)
+end
+
+-- A file of GraphQL opened: the collections of its directory at the right
+-- and the response at the bottom, the editor where the request window
+-- would be
+mc.on("editor.open", function(ev)
+    if not is_graphql_file(ev.path) then
+        return
+    end
+    if not ui.is_open() then
+        rest_ui:call("open", { dir = dir_of(ev.path), request = false })
+    end
+    followed.def = nil
+    rest_ui:call("mark_lines", { path = ev.path, first = 0, last = 0 })
+    if ev.editor ~= nil then
+        follow_cursor(ev.editor, ev.path)
+    end
+end)
+
+mc.on("editor.cursor", function(ev)
+    if is_graphql_file(ev.path) and ev.editor ~= nil then
+        follow_cursor(ev.editor, ev.path)
+    end
+end)
+
+-- The line of the cursor is the same.  The name and the definitions of an operation being typed
+-- wait till the cursor leaves them
+mc.on("editor.change", function(ev)
+    if not is_graphql_file(ev.path) or ev.editor == nil or ev.path ~= followed.path then
+        return
+    end
+    local text, sel = ev.editor:text(), ev.editor:selection()
+    local parsed = text ~= nil and gqlfile.parse(text) or nil
+    if parsed == nil or sel == nil or sel.cursor == nil then
+        return
+    end
+    ui.follow_text(ev.path, text, parsed)
+    local op = gqlfile.at(parsed, sel.cursor.offset + 1)
+    if op ~= nil then
+        ui.select_definition(ev.path, parsed, op)
+    end
+    if op == nil or not text:sub(op.s, sel.cursor.offset):find("{", 1, true) then
+        return
+    end
+    follow_cursor(ev.editor, ev.path)
+end)
+
+mc.on("editor.save", function(ev)
+    if is_graphql_file(ev.path) or is_http_file(ev.path) then
+        ui.follow_text(ev.path, nil)
+        ui.reload()
+        followed.def = nil
+    end
+end)
+
+------------------------------------------------------------------------
 -- A run of the requests of a file
 
 local function show_report()
@@ -962,7 +1268,6 @@ http:on("finished", function(args)
     end
     local done = current
     current = nil
-
     local result, err = http:call("result", { session = session, id = done.id })
     if result == nil then
         mc.ui.status(TITLE .. ": " .. tostring(err))
@@ -986,18 +1291,34 @@ http:on("finished", function(args)
     for _, v in ipairs(judge(done.request, result, body)) do
         verdicts[#verdicts + 1] = v
     end
-    history_add({ os.date("%Y-%m-%d %H:%M:%S"),
+    -- a response of GraphQL with errors is no success, whatever its status
+    local errs = nil
+    if done.graphql ~= nil and result.state == "complete" then
+        errs = graphql_errors(done, body)
+        verdicts[#verdicts + 1] = { line = done.request.line, text = "GraphQL errors",
+                                    ok = errs == nil or #errs == 0,
+                                    why = errs ~= nil and (#errs .. " in the response") or nil }
+    end
+    local entry = { os.date("%Y-%m-%d %H:%M:%S"),
         result.state == "complete" and tostring(result.status) or result.state,
         tostring(math.floor((result.total_ms or 0) + 0.5)) .. "ms",
         done.request.method, without_query(done.display.url),
-        (done.path or "") .. ":" .. done.request.line })
+        (done.path or "") .. ":" .. done.request.line }
+    if done.graphql ~= nil then
+        -- what tells one request of GraphQL from another, and brings it back
+        entry[#entry + 1] = result.state == "complete"
+            and ui.outcome(result.status, errs ~= nil and #errs or 0) or result.state:upper()
+        entry[#entry + 1] = done.graphql.kind
+        entry[#entry + 1] = done.graphql.operation
+    end
+    history_add(entry)
 
     -- the response before goes: one is kept, for the window and to be saved
     if shown ~= nil then
         release(shown.id)
     end
     shown = { id = done.id, label = done.label, dir = done.dir, result = result,
-              body = body, error = body_err, verdicts = verdicts,
+              errors = errs ~= nil and #errs or 0, body = body, error = body_err, verdicts = verdicts,
               masked = done.display.url:find("{{", 1, true) ~= nil }
     -- the windows of the REST client show it, when the request is theirs
     if done.ui then
@@ -1005,6 +1326,12 @@ http:on("finished", function(args)
         ui.busy(false)
     else
         render()
+    end
+    if done.graphql ~= nil then
+        show_errors(errs)
+        if errors_window ~= nil then
+            viewer:call("set_footer", { id = errors_window, footer = ui.status(shown) })
+        end
     end
 
     if run ~= nil then
@@ -1030,7 +1357,68 @@ viewer:on("closed", function(args)
         window = nil
     elseif args.id == report then
         report = nil
+    elseif args.id == errors_window then
+        errors_window = nil
+        listed = {}
     end
+end)
+
+-- Enter on a row of the history: the cursor in the operation
+local function restore_request(entry)
+    if entry == nil then
+        mc.ui.message(TITLE, "Only a request of GraphQL is brought back from the history")
+        return
+    end
+    local name = entry.name ~= "" and entry.name or "(anonymous)"
+    local text = followed.path == entry.path and followed.editor ~= nil and followed.editor:text()
+        or read_text(entry.path)
+    local parsed = text ~= nil and gqlfile.parse(text) or nil
+    local op = nil
+    for _, d in ipairs(parsed ~= nil and parsed.defs or {}) do
+        if d.kind == entry.kind and (d.name or "") == entry.name then
+            op = op or d
+        end
+    end
+    if op == nil then
+        mc.ui.message(TITLE, string.format("There is no %s %s in %s any more", entry.kind, name,
+            (entry.path or "?"):match("[^/]*$")))
+        return
+    end
+    rest_ui:call("show_file", { path = entry.path, line = op.line, column = op.col })
+    -- the file in front already: no event of its cursor may come
+    local editor = mc.editor.current()
+    if editor ~= nil and editor:path() == entry.path then
+        follow_cursor(editor, entry.path)
+    end
+end
+
+-- Enter or a double click on an error: its place in its file
+viewer:on("activate", function(args)
+    if ui.is_history(args.id) then
+        restore_request(history_shown[(args.line or 0) + 1])
+        return
+    end
+    if errors_window == nil or args.id ~= errors_window then
+        return
+    end
+    local place = listed[(args.line or 0) + 1]
+    if place == nil then
+        mc.ui.status(TITLE .. ": the error has no place in the files")
+        return
+    end
+    -- the definition where it is now: the file may have changed since it went
+    local line = place.line
+    local editor = mc.editor.current()
+    local text = (editor ~= nil and editor:path() == place.path) and editor:text()
+        or read_text(place.path)
+    local piece = place.piece
+    local at = text ~= nil and text:find(piece.text, 1, true) or nil
+    if at ~= nil then
+        line = select(1, place_of(text, at)) + (place.line - piece.line)
+    else
+        mc.ui.status(TITLE .. ": the request has changed since it was sent")
+    end
+    rest_ui:call("show_file", { path = place.path, line = line, column = place.column })
 end)
 
 mc.on("startup", function(ev)
@@ -1305,7 +1693,12 @@ end
 ------------------------------------------------------------------------
 -- The commands
 
+local history_window = nil  -- of the viewer, without the windows of the client
+
 local function show_history()
+    if ui.show_history() then
+        return
+    end
     local text = history_file ~= nil and read_text(history_file) or nil
     if text == nil or text == "" then
         mc.ui.message(TITLE, "No request in the history yet")
@@ -1315,8 +1708,15 @@ local function show_history()
     for line in text:gmatch("[^\n]+") do
         table.insert(lines, 1, (line:gsub("\t", "  ")))
     end
-    viewer:call("open", { title = "HTTP history", text = table.concat(lines, "\n") .. "\n",
-                          place = "bottom", size = 40, focus = true })
+    local shown_text = table.concat(lines, "\n") .. "\n"
+    if history_window ~= nil
+        and viewer:call("set_text", { id = history_window, text = shown_text }) ~= nil then
+        viewer:call("show", { id = history_window, focus = true })
+        return
+    end
+    local r = viewer:call("open", { title = "HTTP history", text = shown_text, place = "bottom",
+                                    size = 40, focus = true })
+    history_window = r ~= nil and r.id or nil
 end
 
 local function choose_environment(editor, in_dir)
@@ -1363,6 +1763,8 @@ local function choose_environment(editor, in_dir)
     environment = names[tonumber(r.values.env:sub(2)) or 0]
     environment_dir = environment ~= nil and dir or nil
     mc.ui.status(TITLE .. ": environment " .. (environment or "none"))
+    -- the collections show it, with its values
+    ui.reload()
 end
 
 -- The editor of a .http file, or nil; a key elsewhere is the editor's own.
@@ -1370,6 +1772,15 @@ local function http_editor(ev)
     local editor = ev.editor or mc.editor.current()
     local path = editor ~= nil and editor:path() or nil
     if not is_http_file(path) then
+        return nil
+    end
+    return editor
+end
+
+local function graphql_editor(ev)
+    local editor = ev.editor or mc.editor.current()
+    local path = editor ~= nil and editor:path() or nil
+    if not is_graphql_file(path) then
         return nil
     end
     return editor
@@ -1390,19 +1801,24 @@ mc.macro {
     area = "editor",
     key = "F5",
     priority = 60,
-    description = "Send the HTTP request under the cursor; F5 again cancels it",
+    description = "Send the HTTP request, or the GraphQL operation, under the cursor; F5 again cancels it",
     menu = { path = "HTTP", label = "Send request", position = 900 },
     action = function(ev)
         local editor = http_editor(ev)
+        local graphql = editor == nil and graphql_editor(ev) or nil
         -- in the windows of the REST client F5 is theirs
-        if editor == nil or ui.focused() then
+        if (editor == nil and graphql == nil) or ui.focused() then
             return mc.PASS
         end
         if current ~= nil then
             cancel_current()
             return mc.CONSUME
         end
-        send(editor)
+        if graphql ~= nil then
+            send_graphql(graphql)
+        else
+            send(editor)
+        end
         return mc.CONSUME
     end,
 }
@@ -1462,7 +1878,7 @@ mc.macro {
     description = "Show the HTTP response formatted, raw or its head only",
     menu = { path = "HTTP", label = "Response view", position = 902 },
     action = function(ev)
-        if http_editor(ev) == nil and ev.key ~= nil then
+        if http_editor(ev) == nil and graphql_editor(ev) == nil and ev.key ~= nil then
             return mc.PASS
         end
         if shown == nil then
@@ -1583,6 +1999,163 @@ mc.macro {
             http:call("clear_cookies", { session = session })
         end
         mc.ui.status(TITLE .. ": the values typed and the cookies are forgotten")
+        return mc.CONSUME
+    end,
+}
+
+------------------------------------------------------------------------
+-- A message of GraphQL, its lines cut at the words to fit the screen: what
+-- a server says comes as one long line
+local function graphql_message(text)
+    local width = 70
+    local out = {}
+    for paragraph in (tostring(text) .. "\n"):gmatch("(.-)\n") do
+        local line = ""
+        for word in paragraph:gmatch("%S+") do
+            if line ~= "" and #line + 1 + #word > width then
+                out[#out + 1] = line
+                line = word
+            else
+                line = line == "" and word or (line .. " " .. word)
+            end
+        end
+        out[#out + 1] = line
+    end
+    mc.ui.message("GraphQL", table.concat(out, "\n"))
+end
+
+------------------------------------------------------------------------
+-- The menu GraphQL
+
+-- The editor of a .graphql file of a command of the menu; nil, told, for another
+local function graphql_command_editor(ev)
+    local editor = graphql_editor(ev)
+    if editor == nil then
+        mc.ui.message("GraphQL", "Not a .graphql or .gql file")
+    end
+    return editor
+end
+
+-- The windows of GraphQL chosen in the menu Window, not open yet
+rest_ui:on("event", function(args)
+    if args.what ~= "graphql_window" then
+        return
+    end
+    local editor = graphql_editor({})
+    if editor == nil and followed.editor ~= nil and is_graphql_file(followed.editor:path()) then
+        editor = followed.editor
+    end
+    if editor == nil then
+        graphql_message("Open a .graphql or .gql file first")
+        return
+    end
+    local path = editor:path()
+    if args.id == "collections" then
+        rest_ui:call("open", { dir = dir_of(path), request = false })
+    end
+end)
+
+mc.macro {
+    id = "graphql-run",
+    area = "editor",
+    description = "Send the GraphQL operation under the cursor, or the one selected",
+    menu = { path = "GraphQL", label = "Run operation", position = 920 },
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor == nil then
+            return mc.CONSUME
+        end
+        if current ~= nil then
+            cancel_current()
+        else
+            send_graphql(editor)
+        end
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-environment",
+    area = "editor",
+    description = "Choose the environment of the GraphQL requests, of http-client.env.json",
+    menu = { path = "GraphQL", label = "Environment...", position = 926 },
+    action = function(ev)
+        choose_environment(ev.editor or mc.editor.current())
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-collections",
+    area = "editor",
+    description = "Show the operations of the .graphql files of the directory, and the response",
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            rest_ui:call("open", { dir = dir_of(editor:path()), request = false })
+        end
+        return mc.CONSUME
+    end,
+}
+
+-- The commands of the menu HTTP that are of GraphQL too
+
+mc.macro {
+    id = "graphql-response-view",
+    area = "editor",
+    description = "Show the response of GraphQL formatted, raw or its head only",
+    menu = { path = "GraphQL", label = "Response view", position = 922, separator = true },
+    action = function()
+        next_view()
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-save-response",
+    area = "editor",
+    description = "Save the body of the response of GraphQL into a file",
+    menu = { path = "GraphQL", label = "Save response...", position = 923 },
+    action = function()
+        save_response()
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-history",
+    area = "editor",
+    description = "Show the requests sent: no bodies, no queries, no secrets",
+    menu = { path = "GraphQL", label = "History", position = 924 },
+    action = function()
+        show_history()
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-new-collection",
+    area = "editor",
+    description = "Make a new file of GraphQL among the collections: its name, the address of its server",
+    menu = { path = "GraphQL", label = "New collection...", position = 929, separator = true },
+    action = function(ev)
+        if not ui.is_open() then
+            local editor = ev.editor or mc.editor.current()
+            local path = editor ~= nil and editor:path() or nil
+            rest_ui:call("open", { dir = dir_of(path), request = false })
+        end
+        ui.new_collection()
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-trust-hooks",
+    area = "editor",
+    description = "Read the hooks of Lua beside the .graphql file, and trust them or not",
+    menu = { path = "GraphQL", label = "Trust hooks...", position = 928 },
+    action = function(ev)
+        trust_hooks(ev.editor or mc.editor.current())
         return mc.CONSUME
     end,
 }
@@ -1710,6 +2283,28 @@ local function paste_curl_into(editor, text)
 end
 
 mc.macro {
+    id = "graphql-copy-curl",
+    area = "editor",
+    description = "Copy the GraphQL operation of the cursor to the clipboard as a command of curl",
+    menu = { path = "GraphQL", label = "Copy as cURL", position = 921 },
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor == nil then
+            return mc.CONSUME
+        end
+        keep_pending(editor)
+        local file, request = graphql_of(editor)
+        if file == nil then
+            mc.ui.message(TITLE, request)
+        else
+            local path = editor:path()
+            copy_curl(file, request, dir_of(path), path)
+        end
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
     id = "copy-curl",
     area = "editor",
     description = "Copy the HTTP request to the clipboard as a command of curl",
@@ -1767,14 +2362,34 @@ mc.macro {
 ------------------------------------------------------------------------
 -- The windows of the REST client (lib/ui.lua)
 
--- The lines of the history, the last first
+-- The history, the last first: the lines of its tab, and what each is of,
+-- for Enter there.  An operation of GraphQL by its outcome and its name: its
+-- method and its address say nothing
 local function history_lines()
     local text = history_file ~= nil and read_text(history_file) or ""
-    local lines = {}
+    local lines, today = {}, os.date("%Y-%m-%d ")
+    history_shown = {}
     for line in text:gmatch("[^\n]+") do
-        table.insert(lines, 1, (line:gsub("\t", "  ")))
+        local f = {}
+        for part in (line .. "\t"):gmatch("(.-)\t") do
+            f[#f + 1] = part
+        end
+        local shown_line = line:gsub("\t", "  ")
+        if #f >= 9 then
+            local when = f[1]:sub(1, #today) == today and f[1]:sub(#today + 1, -4) or f[1]:sub(6, -4)
+            shown_line = string.format("%-11s  %-9s  %-24s  %8s", when, f[7],
+                f[9] ~= "" and f[9] or "(anonymous)", (f[3]:gsub("ms$", " ms")))
+            history_shown[#lines + 1] = { path = f[6]:match("^(.*):%d+$"), kind = f[8], name = f[9] }
+        end
+        lines[#lines + 1] = shown_line
     end
-    return lines
+    local out, of = {}, {}
+    for k = #lines, 1, -1 do
+        out[#out + 1] = lines[k]
+        of[#out] = history_shown[k]
+    end
+    history_shown = of
+    return out
 end
 
 -- The scripts of a request as the code of a file of hooks: { name, key, text,
@@ -1895,6 +2510,20 @@ ui.attach {
     response = function() return shown end,
     body_lines = function(result, body) return body_lines(result, body, true) end,
     environment = function() return environment end,
+    -- the variables of the environment chosen in dir: { name, value, secret }, by name
+    environment_values = function(dir)
+        if environment == nil then
+            return {}
+        end
+        local envs = environments_of(dir)
+        local vars = envs ~= nil and envs[environment] or nil
+        local out = {}
+        for name, v in pairs(vars or {}) do
+            out[#out + 1] = { name = name, value = tostring(v.value), secret = v.secret }
+        end
+        table.sort(out, function(a, b) return a.name < b.name end)
+        return out
+    end,
     choose_environment = function(dir) choose_environment(nil, dir) end,
     keep_secret = keep_secret,
     history = history_lines,

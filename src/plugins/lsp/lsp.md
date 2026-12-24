@@ -160,9 +160,15 @@ characters, such as *postgres-language-server* 0.28.
 
 In *requests*
 *${env:NAME}* is an environment variable, *${command_dir}* the directory of
-the server program.
+the server program. In *initialization_options* *${cache_dir}* works too.
 
 The *mongolsp* server completes MongoDB queries in *bluerig -Q*. It is the
 server of the MongoDB extension for VS Code
 (<https://github.com/blue-panels/mongolsp>) and must be in PATH; it gets the
 connection string from *MC_MONGO_URI*.
+
+The *gqlls* server (<https://github.com/blue-panels/gqlls>) checks and
+completes the queries of *.graphql* and *.gql* files by the schema the REST
+client read (GraphQL > Update schema...); it starts by itself and reads the
+schema again without a restart. It is one program with no node, and must be in
+PATH.
