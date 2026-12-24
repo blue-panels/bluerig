@@ -2811,7 +2811,10 @@ I punti in cui i file sono stati lasciati, per
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-Il file degli appunti dell'editor.
+Il file degli appunti dell'editor. Con \fIclipboard_osc52=true\fP in \fI[Misc]\fP di
+\fI~/.config/bluerig/ini\fP una copia va anche negli appunti del terminale, con la
+sequenza OSC 52, in locale e via ssh; tmux richiede \fIset \-g set\-clipboard on\fP\&.
+Un testo oltre i 75000 byte non viene inviato.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

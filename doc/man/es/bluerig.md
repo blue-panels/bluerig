@@ -1860,7 +1860,10 @@ directorio actual, se usa en lugar del menú personal o del general.
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: El archivo del portapapeles del editor.
+: El archivo del portapapeles del editor. Con *clipboard_osc52=true* en *[Misc]* de
+*~/.config/bluerig/ini* una copia va también al portapapeles del terminal, con
+la secuencia OSC 52, en local y por ssh; tmux necesita
+*set -g set-clipboard on*. Un texto de más de 75000 bytes no se envía.
 
 *~/.local/share/bluerig/macros*
 : Las [macros](#macros) grabadas.

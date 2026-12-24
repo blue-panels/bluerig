@@ -1869,7 +1869,10 @@ directory corrente, viene usato al posto del menu personale o di sistema.
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: Il file degli appunti dell'editor.
+: Il file degli appunti dell'editor. Con *clipboard_osc52=true* in *[Misc]* di
+*~/.config/bluerig/ini* una copia va anche negli appunti del terminale, con la
+sequenza OSC 52, in locale e via ssh; tmux richiede *set -g set-clipboard on*.
+Un testo oltre i 75000 byte non viene inviato.
 
 *~/.local/share/bluerig/macros*
 : Le [macro](#macros) registrate.

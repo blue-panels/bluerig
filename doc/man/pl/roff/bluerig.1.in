@@ -2769,7 +2769,10 @@ Miejsca, w których zostawiono pliki, dla
 
 .TP
 \fI~/.local/share/bluerig/clipboard\fP
-Plik schowka edytora.
+Plik schowka edytora. Z \fIclipboard_osc52=true\fP w sekcji \fI[Misc]\fP pliku
+\fI~/.config/bluerig/ini\fP kopia trafia też do schowka terminala, sekwencją OSC 52,
+lokalnie i przez ssh; tmux wymaga \fIset \-g set\-clipboard on\fP\&. Tekst dłuższy niż
+75000 bajtów nie jest wysyłany.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

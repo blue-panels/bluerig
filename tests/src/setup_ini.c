@@ -116,6 +116,7 @@ START_TEST (test_load)
                 "[Misc]\n"
                 "clipboard_store=xclip -i\n"
                 "clipboard_paste=xclip -o\n"
+                "clipboard_osc52=true\n"
                 "autodetect_codeset=UTF-8\n"
                 "source_codepage=KOI8-R\n"
                 "[Colors]\n"
@@ -131,6 +132,7 @@ START_TEST (test_load)
     mctest_assert_str_eq (edit_options.filesize_threshold, "64M");
     mctest_assert_str_eq (clipboard_store_path, "xclip -i");
     mctest_assert_str_eq (clipboard_paste_path, "xclip -o");
+    mctest_assert_true (clipboard_osc52);
     mctest_assert_true (is_autodetect_codeset_enabled);
     ck_assert_int_eq (mc_global.source_codepage, get_codepage_index ("KOI8-R"));
     ck_assert_int_ge (mc_global.source_codepage, 0);
@@ -200,6 +202,7 @@ START_TEST (test_save)
     ck_assert_msg (strstr (text, "editor_visible_tabs=true") != NULL, "%s", text);
     ck_assert_msg (strstr (text, "editor_tab_spacing=4") != NULL, "%s", text);
     ck_assert_msg (strstr (text, "clipboard_store=wl-copy") != NULL, "%s", text);
+    ck_assert_msg (strstr (text, "clipboard_osc52=") != NULL, "%s", text);
     g_free (text);
     done_setup ();
 }

@@ -1824,7 +1824,10 @@ katalogu, jest używany zamiast menu z katalogu domowego albo systemowego.
 *editor_option_save_position*.
 
 *~/.local/share/bluerig/clipboard*
-: Plik schowka edytora.
+: Plik schowka edytora. Z *clipboard_osc52=true* w sekcji *[Misc]* pliku
+*~/.config/bluerig/ini* kopia trafia też do schowka terminala, sekwencją OSC 52,
+lokalnie i przez ssh; tmux wymaga *set -g set-clipboard on*. Tekst dłuższy niż
+75000 bajtów nie jest wysyłany.
 
 *~/.local/share/bluerig/macros*
 : Nagrane [makra](#macros).
