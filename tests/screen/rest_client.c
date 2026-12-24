@@ -46,10 +46,14 @@ const mc_editor_plugin_t *mc_editor_plugin_register (void);
 
 static GPtrArray *sent = NULL;  // the URLs
 static char *body = NULL;
-static int finished = 0;           // the requests told to be finished
-static char *sent_body = NULL;     // the body of the last request
-static char *sent_headers = NULL;  // its headers, "Name: value\n" each
-static const char *reply = "{}";   // the body of the responses
+static int finished = 0;                // the requests told to be finished
+static char *sent_body = NULL;          // the body of the last request
+static char *sent_headers = NULL;       // its headers, "Name: value\n" each
+static const char *reply = "{}";        // the body of the responses
+static GPtrArray *said = NULL;          // the texts sent by a WebSocket
+static const char *heard = NULL;        // the text it has to give, once
+static int cancels = 0;                 // the requests cancelled
+static const char *state = "complete";  // of the results
 
 static GVariant *
 http_call (void *data, const char *method, GVariant *args, GError **error)
@@ -123,10 +127,31 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
     {
         g_free (body);
         body = g_strdup (reply);
-        g_variant_dict_insert (&d, "state", "s", "complete");
+        g_variant_dict_insert (&d, "state", "s", state);
         g_variant_dict_insert (&d, "status", "x", (gint64) 200);
         g_variant_dict_insert (&d, "total_ms", "x", (gint64) 1);
         g_variant_dict_insert (&d, "body_size", "x", (gint64) strlen (body));
+    }
+    else if (strcmp (method, "receive") == 0)
+    {
+        const char *texts[] = { heard, NULL };
+
+        g_variant_dict_insert (&d, "opened", "b", TRUE);
+        g_variant_dict_insert_value (&d, "messages", g_variant_new_strv (texts, -1));
+        g_variant_dict_insert (&d, "dropped", "x", (gint64) 0);
+        heard = NULL;
+    }
+    else if (strcmp (method, "send") == 0)
+    {
+        const char *text = NULL;
+
+        ck_assert (g_variant_lookup (args, "text", "&s", &text));
+        g_ptr_array_add (said, g_strdup (text));
+    }
+    else if (strcmp (method, "cancel") == 0)
+    {
+        cancels++;
+        g_variant_dict_insert (&d, "accepted", "b", TRUE);
     }
     else if (strcmp (method, "write_private") == 0)
     {
@@ -229,6 +254,10 @@ setup (void)
     editor_setup ("api");
     lua_shipped ();
     sent = g_ptr_array_new_with_free_func (g_free);
+    said = g_ptr_array_new_with_free_func (g_free);
+    heard = NULL;
+    cancels = 0;
+    state = "complete";
     finished = 0;
     ck_assert (mc_service_register ("http", http_call, NULL, &error));
     ck_assert (mc_service_register ("lsp", lsp_call, NULL, &error));
@@ -248,6 +277,7 @@ teardown (void)
     g_free (lsp_asked);
     lsp_asked = NULL;
     g_ptr_array_free (sent, TRUE);
+    g_ptr_array_free (said, TRUE);
     g_free (body);
     body = NULL;
     g_free (sent_body);
@@ -525,6 +555,137 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The WebSocket has opened, or @text has come by it */
+static void
+hear (const char *text)
+{
+    heard = text;
+    mc_service_emit ("http", "message", g_variant_new_parsed ("{'id': <%x>}", (gint64) sent->len));
+    idle ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* F5 on a subscription: a socket at the address of the subscriptions, the headers in the
+   handshake and in the first text, the query once the server lets it in; F5 again closes it, and
+   the next F5 opens another.  A query goes as ever meanwhile */
+START_TEST (test_graphql_subscription)
+{
+    const char *error = NULL;
+
+    graphql_action ("live.graphql",
+                    "# @endpoint https://h/graphql\n# @header X-Trace: 1\n"
+                    "subscription Orders { orderCreated { id } }\n"
+                    "query Q { a }\n",
+                    "rest:graphql-collections");
+    key (KEY_DOWN);
+    key (KEY_DOWN);
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_str_eq (g_ptr_array_index (sent, 0), "wss://h/graphql");
+    ck_assert_str_eq (sent_headers, "X-Trace: 1\nSec-WebSocket-Protocol: graphql-transport-ws\n");
+    ck_assert_ptr_null (sent_body);
+    ck_assert_int_eq (said->len, 0);
+
+    hear (NULL);
+    ck_assert_int_eq (said->len, 1);
+    ck_assert_str_eq (g_ptr_array_index (said, 0),
+                      "{\"type\": \"connection_init\", \"payload\": {\"X-Trace\": \"1\", "
+                      "\"headers\": {\"X-Trace\": \"1\"}}}");
+    hear ("{\"type\":\"connection_ack\"}");
+    ck_assert_int_eq (said->len, 2);
+    ck_assert_str_eq (g_ptr_array_index (said, 1),
+                      "{\"id\": \"1\", \"type\": \"subscribe\", \"payload\": {\"query\": "
+                      "\"subscription Orders { orderCreated { id } }\", "
+                      "\"operationName\": \"Orders\"}}");
+    hear ("{\"type\":\"ping\"}");
+    ck_assert_int_eq (said->len, 3);
+    // the values of an event are offered in the variables
+    hear ("{\"id\":\"1\",\"type\":\"next\",\"payload\":{\"data\":{\"orderCreated\":{\"id\":17}}}}");
+    ck_assert_str_eq (lsp_asked, "gqlls/responseValues");
+    ck_assert_ptr_nonnull (strstr (lsp_params, "orderCreated"));
+
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (cancels, 1);
+    ck_assert_int_eq (sent->len, 1);
+    state = "cancelled";
+    respond ();
+
+    // a query beside the next one: neither ends the other
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (sent->len, 2);
+    key (KEY_DOWN);
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (cancels, 1);
+    ck_assert_int_eq (sent->len, 3);
+    ck_assert_str_eq (g_ptr_array_index (sent, 2), "https://h/graphql");
+    // the query has its response, the subscription is closed by F5 on it
+    state = "complete";
+    finished = 2;
+    respond ();
+    key (KEY_UP);
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (cancels, 2);
+    ck_assert_int_eq (sent->len, 3);
+    state = "cancelled";
+    mc_service_emit ("http", "finished", g_variant_new_parsed ("{'id': <%x>}", (gint64) 2));
+    idle ();
+
+    // the server ends the next one: the socket is closed from here
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (sent->len, 4);
+    hear ("{\"type\":\"connection_ack\"}");
+    hear ("{\"id\":\"1\",\"type\":\"complete\"}");
+    ck_assert_int_eq (cancels, 3);
+    respond ();
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Two subscriptions at once: F5 on one opens or closes it alone */
+START_TEST (test_graphql_two_subscriptions)
+{
+    const char *error = NULL;
+    int i;
+
+    graphql_action ("two.graphql",
+                    "# @endpoint http://h/graphql\nsubscription A { a }\nsubscription B { b }\n",
+                    "rest:graphql-collections");
+    for (i = 0; i < 2; i++)
+    {
+        key (KEY_DOWN);
+        idle ();
+        ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+        idle ();
+    }
+    ck_assert_int_eq (sent->len, 2);
+    ck_assert_int_eq (cancels, 0);
+    // the first closed, the second goes on: F5 on it closes it too, and opens nothing
+    key (KEY_UP);
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (cancels, 1);
+    key (KEY_DOWN);
+    idle ();
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:send-request", &error));
+    idle ();
+    ck_assert_int_eq (cancels, 2);
+    ck_assert_int_eq (sent->len, 2);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* nothing goes when a fragment is missing, and the user is told why */
 START_TEST (test_graphql_missing_fragment)
 {
@@ -738,6 +899,41 @@ window_titled (const char *start)
     ck_abort_msg ("no window %s", start);
     return NULL;
 }
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* An open subscription is closed by F5 in the window of its variables and by the menu too, and not
+   opened once more */
+START_TEST (test_graphql_subscription_closed)
+{
+    const char *error = NULL;
+
+    graphql_action ("live.graphql", "# @endpoint http://h/graphql\nsubscription A { a }\n",
+                    "rest:graphql-collections");
+    key (KEY_DOWN);
+    idle ();
+    (void) window_titled ("Variables");
+    key (KEY_F (5));
+    idle ();
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_int_eq (cancels, 0);
+    (void) window_titled ("Variables");
+    key (KEY_F (5));
+    idle ();
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_int_eq (cancels, 1);
+    state = "cancelled";
+    respond ();
+
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-run", &error));
+    idle ();
+    ck_assert_int_eq (sent->len, 2);
+    ck_assert (mc_runtime_plugins_invoke_action ("lua", "editor", "rest:graphql-run", &error));
+    idle ();
+    ck_assert_int_eq (sent->len, 2);
+    ck_assert_int_eq (cancels, 2);
+}
+END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -1194,6 +1390,8 @@ click (int y, int x)
     event.y = y + 1;
     event.type = GPM_DOWN | GPM_SINGLE;
     (void) WIDGET (dlg)->mouse_handler (WIDGET (dlg), &event);
+    // the scripts hear of the cursor before the button is up
+    idle ();
     event.type = GPM_UP | GPM_SINGLE;
     (void) WIDGET (dlg)->mouse_handler (WIDGET (dlg), &event);
     idle ();
@@ -1500,6 +1698,9 @@ main (void)
     tcase_add_test (tc_core, test_run_scripts);
     tcase_add_test (tc_core, test_run_not_trusted);
     tcase_add_test (tc_core, test_graphql_send);
+    tcase_add_test (tc_core, test_graphql_subscription);
+    tcase_add_test (tc_core, test_graphql_subscription_closed);
+    tcase_add_test (tc_core, test_graphql_two_subscriptions);
     tcase_add_test (tc_core, test_graphql_missing_fragment);
     tcase_add_test (tc_core, test_graphql_block_line);
     tcase_add_test (tc_core, test_graphql_tree);

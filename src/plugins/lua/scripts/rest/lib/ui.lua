@@ -25,6 +25,7 @@
 local httpfile = require("httpfile")
 local gqlfile = require("gqlfile")
 local curl = require("curl")
+local gqllive = require("gqllive")
 
 local M = {}
 
@@ -32,6 +33,7 @@ local rest = mc.service("rest-ui")
 local viewer = mc.service("viewer")
 
 local TABS = { "Body", "Headers", "Trace", "Tests", "History" }
+local EVENTS = "Events"   -- the tab of a subscription, made when one is opened
 local RESPONSE_SIZE = 40  -- of the screen, percent
 
 -- the files of GraphQL changed in the editor and not saved, by path: { text, parsed }
@@ -684,8 +686,57 @@ function M.show_response(shown)
     end
 end
 
+-- What the keys of the window of the subscriptions do; they come from the rest plugin
+local EVENTS_KEYS = "F4 Edit  F5 Unsubscribe  F8 Clear"
+
+-- The state of the subscriptions on the frame of their window, and its keys
+function M.show_live_status(feed)
+    if tabs[EVENTS] ~= nil then
+        viewer:call("set_footer", { id = tabs[EVENTS],
+                                    footer = gqllive.frame(feed) .. "  " .. EVENTS_KEYS })
+        rest:call("redraw", {})
+    end
+end
+
+-- The events of the subscriptions that have come, in their window when it is there: the view goes
+-- with the last one, unless the user has gone up to read or has marked some
+function M.show_live(feed)
+    local id = tabs[EVENTS]
+    if id == nil then
+        return
+    end
+    local info = viewer:call("info", { id = id }) or {}
+    if not info.selected then
+        local follow = (info.top or 0) + (info.lines or 0) >= (info.total or 0)
+        local lines = gqllive.lines(feed, info.cols or 80)
+        viewer:call("set_text", { id = id, text = table.concat(lines, "\n") .. "\n" })
+        if follow then
+            viewer:call("scroll_to", { id = id, line = #lines })
+        end
+    end
+    -- F4 there: the events in the editor, a JSON a line
+    rest:call("set_body", { events = true, window = info.window or 0, name = "events.jsonl",
+                            text = gqllive.text(feed) })
+    M.show_live_status(feed)
+end
+
+-- The window of a subscription that starts, in front of the tabs, at its end
+function M.open_live(feed)
+    if tabs[EVENTS] == nil then
+        put_tab(EVENTS, EVENTS, "")
+    end
+    if tabs[EVENTS] ~= nil then
+        viewer:call("show", { id = tabs[EVENTS], focus = false })
+    end
+    M.show_live(feed)
+    if tabs[EVENTS] ~= nil then
+        viewer:call("scroll_to", { id = tabs[EVENTS], line = math.maxinteger // 2 })
+    end
+end
+
 -- The windows of the response go with those of the client
 local function close_response()
+    st.api.disconnect()
     for name, id in pairs(tabs) do
         viewer:call("close", { id = id })
         tabs[name] = nil
@@ -1131,6 +1182,14 @@ local function on_event(args)
         st.draft = nil
         return
     end
+    if args.what == "disconnect" then
+        st.api.disconnect()
+        return
+    end
+    if args.what == "clear_events" then
+        st.api.clear_events()
+        return
+    end
     if args.what == "open" then
         st.dir = args.dir or st.dir or (os.getenv("PWD") or ".")
         load_files()
@@ -1227,7 +1286,8 @@ end
 
 -- Listen to the windows.  api is what init.lua lends: send (file, request,
 -- dir, path, scripts) -> err, running, cancel, response, body_lines,
--- environment, choose_environment (dir), history, dir_of
+-- environment, choose_environment (dir), history, dir_of, disconnect: close
+-- the subscriptions, clear_events
 function M.attach(api)
     st = { api = api, dir_of = api.dir_of, files = {} }
     if not subscribed then
@@ -1243,6 +1303,9 @@ function M.attach(api)
                     tabs[name] = nil
                     if name == "Body" then
                         rest:call("set_body", { window = 0 })
+                    elseif name == EVENTS then
+                        rest:call("set_body", { events = true, window = 0 })
+                        st.api.disconnect()
                     end
                 end
             end
@@ -1347,6 +1410,13 @@ end
 -- Whether a window of the viewer is the history
 function M.is_history(id)
     return tabs.History ~= nil and tabs.History == id
+end
+
+-- The history in its tab, when it is there
+function M.renew_history()
+    if M.is_open() and tabs.History ~= nil then
+        put_tab("History", "History", table.concat(st.api.history(), "\n"))
+    end
 end
 
 -- The history in its tab, in front; false when there is none

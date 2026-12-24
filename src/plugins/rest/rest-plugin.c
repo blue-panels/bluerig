@@ -41,6 +41,8 @@
  *                  current one; request false: the collections and the response without the
  *                  window of the request, for a file of GraphQL edited in the editor.
  *                  -> graphql: the editor was started by bluerig -L
+ *    redraw        the screen drawn now, not at the next key: what a script has changed from a
+ *                  signal is seen
  *    mark_lines    path, first, last: the lines of the operation of GraphQL of the cursor marked in
  *                  the gutter of the file, those marked before not; first 0: none, but the
  *                  gutter is there
@@ -69,7 +71,9 @@
  *    modified      -> modified: whether the request has changes not in its file
  *    get_request   -> the request of the window, its pairs a(bss)
  *    set_body      window, name, text: the window of the viewer of the body of the response,
- *                  and the body; F4 there opens the text in a file of that name in the editor
+ *                  and the body; F4 there opens the text in a file of that name in the editor.
+ *                  events: the same for the window of a subscription, beside that of the body;
+ *                  F5 there is "disconnect", F8 "clear_events"
  *    busy          busy: a request sent, its response not come yet (TRUE), or come (FALSE); Send
  *                  is blocked meanwhile and a wheel turns on the frame of the request
  *    focused       -> focused: whether a window of the client has the focus
@@ -153,6 +157,14 @@ typedef struct
     gboolean attached;
 } rest_edit_t;
 
+/* A text F4 opens in the editor from its window of the viewer */
+typedef struct
+{
+    const void *window;  // compared, never used
+    char *name;
+    char *text;
+} rest_text_t;
+
 typedef struct
 {
     mc_editor_host_t *host;
@@ -160,14 +172,12 @@ typedef struct
     edit_tree_t *tree;
     mctree_model_t *model;  // of the collections, the plugin's
     char *tree_title;
-    GVariant *pending;  // a request given before the window is there
-    char *tmp_dir;      // of the files of the fields in the editor, made the first time
-    GPtrArray *edits;   // rest_edit_t
-    // the body of the response, F4 in its window of the viewer; compared, never used
-    const void *body_window;
-    char *body_name;
-    char *body_text;
-    guint body_seq;  // of the response of body_text: its file in the editor is its own
+    GVariant *pending;   // a request given before the window is there
+    char *tmp_dir;       // of the files of the fields in the editor, made the first time
+    GPtrArray *edits;    // rest_edit_t
+    rest_text_t body;    // of the response
+    rest_text_t events;  // of a subscription of GraphQL
+    guint body_seq;      // of the last text given: its file in the editor is its own
     guint edit_seq;
     // the wheel of a request that goes: a thread writes a tick to a pipe the loop of the editor
     // reads
@@ -2128,6 +2138,11 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
         rest_redraw (r);
         return rest_answer_empty ();
     }
+    if (strcmp (method, "redraw") == 0)
+    {
+        rest_redraw (r);
+        return rest_answer_empty ();
+    }
     if (strcmp (method, "focused") == 0)
     {
         void *window = r->host->window_current (r->host);
@@ -2208,22 +2223,26 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     {
         guint64 window = 0;
         gint64 number = 0;
+        gboolean events = FALSE;
+        rest_text_t *t;
 
+        (void) g_variant_lookup (args, "events", "b", &events);
+        t = events ? &r->events : &r->body;
         // as the viewer gives it, or a number of Lua
         if (!g_variant_lookup (args, "window", "t", &window)
             && g_variant_lookup (args, "window", "x", &number))
             window = (guint64) number;
-        r->body_window = (const void *) (gsize) window;
-        g_free (r->body_name);
-        g_free (r->body_text);
-        r->body_name = rest_dup_string (args, "name");
-        r->body_text = rest_dup_string (args, "text");
+        t->window = (const void *) (gsize) window;
+        g_free (t->name);
+        g_free (t->text);
+        t->name = rest_dup_string (args, "name");
+        t->text = rest_dup_string (args, "text");
         r->body_seq++;
         // a name of a file, not a path
-        if (r->body_name != NULL && strchr (r->body_name, '/') != NULL)
+        if (t->name != NULL && strchr (t->name, '/') != NULL)
         {
-            g_free (r->body_name);
-            r->body_name = NULL;
+            g_free (t->name);
+            t->name = NULL;
         }
         return rest_answer_empty ();
     }
@@ -2322,8 +2341,10 @@ rest_plugin_close (void *plugin_data)
         (void) rmdir (r->tmp_dir);
     g_free (r->tmp_dir);
     g_free (r->tree_title);
-    g_free (r->body_name);
-    g_free (r->body_text);
+    g_free (r->body.name);
+    g_free (r->body.text);
+    g_free (r->events.name);
+    g_free (r->events.text);
     g_free (r->shown_id);
     g_free (r->dir);
     g_free (r->marked);
@@ -2344,12 +2365,14 @@ rest_plugin_event (void *plugin_data, void *edit, int event_id, void *payload)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* F4 in the window of the body of the response: the body in the editor, to be read there */
+/* F4 in the window of the body of the response, or of the events: the text in the editor, to be
+   read there */
 static mc_ep_result_t
 rest_plugin_key (void *plugin_data, int key, void *edit)
 {
     rest_t *r = (rest_t *) plugin_data;
     const void *window = r->host->window_current (r->host);
+    const rest_text_t *t = window == r->events.window ? &r->events : &r->body;
 
     // F1 in a window of the client is its help: the editor takes F1 before the windows do
     if (edit == NULL && key == KEY_F (1) && window != NULL
@@ -2358,10 +2381,21 @@ rest_plugin_key (void *plugin_data, int key, void *edit)
         rest_help ();
         return MC_EPR_OK;
     }
-    if (edit != NULL || key != KEY_F (4) || r->body_window == NULL || r->body_name == NULL
-        || *r->body_name == '\0' || window != r->body_window)
+    // F5 there closes the socket: the script does
+    if (edit == NULL && key == KEY_F (5) && window != NULL && window == r->events.window)
+    {
+        rest_emit (r, "disconnect", NULL, NULL);
+        return MC_EPR_OK;
+    }
+    if (edit == NULL && key == KEY_F (8) && window != NULL && window == r->events.window)
+    {
+        rest_emit (r, "clear_events", NULL, NULL);
+        return MC_EPR_OK;
+    }
+    if (edit != NULL || key != KEY_F (4) || t->window == NULL || t->name == NULL || *t->name == '\0'
+        || window != t->window)
         return MC_EPR_NOT_SUPPORTED;
-    rest_edit_open (r, -1, r->body_name, r->body_text);
+    rest_edit_open (r, -1, t->name, t->text);
     return MC_EPR_OK;
 }
 

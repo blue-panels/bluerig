@@ -37,6 +37,7 @@
 local httpfile = require("httpfile")
 local gqlfile = require("gqlfile")
 local gqlschema = require("gqlschema")
+local gqllive = require("gqllive")
 local jsonparse = require("jsonparse")
 local checks = require("checks")
 local importers = require("importers")
@@ -68,6 +69,9 @@ local session = nil   -- the token of our session of the service
 local current = nil   -- { id, label, dir, request, path }: the request that runs
 local shown = nil     -- { id, label, dir, result, body, verdicts }: the response in the window
 local view = 1        -- the index in VIEWS
+local lives = {}      -- the subscriptions with a socket, by the ids of their requests
+local feed = gqllive.feed()  -- the events in that window
+local live_errors = nil  -- the subscription whose errors are in their window
 local window = nil    -- the id of the window of the viewer with the response
 local errors_window = nil  -- the id of the window of the errors of a response of GraphQL
 local listed = {}     -- the errors of that window, by its lines from 1: { path, line, column }
@@ -823,6 +827,16 @@ local function start(file, request, dir, path, extra)
     if spec.url ~= url then
         display = { url = without_query(spec.url) .. "  (by the pre hook)" }
     end
+    local live
+    if request.live then
+        local says
+        spec, says = gqllive.handshake(spec)
+        if spec == nil then
+            return nil, says
+        end
+        display = { url = gqllive.url(display.url) }
+        live = gqllive.new(says, display.url, request.name or "(anonymous)")
+    end
     local token, serr = open_session()
     if token == nil then
         return nil, "The http plugin: " .. tostring(serr)
@@ -834,7 +848,7 @@ local function start(file, request, dir, path, extra)
     end
     return {
         id = r.id, label = request.method .. " " .. display.url, dir = dir,
-        request = request, path = path, display = display, hooks = h, ctx = ctx,
+        request = request, path = path, display = display, hooks = h, ctx = ctx, live = live,
     }
 end
 
@@ -992,11 +1006,10 @@ local function place_of(text, offset)
     return line, offset - bol + 1
 end
 
--- The operation of the editor of a .graphql file to send: the one selected,
--- else the one under the cursor.  Returns the file and the request for start(),
--- the hooks of its scripts, and what to keep for its errors; nil and a
--- message when it cannot go.
-local function graphql_of(editor)
+-- The operation of the editor of a .graphql file: the one selected, else the
+-- one under the cursor.  Returns it, the text it was read from, the file
+-- read, its text; nil and a message
+local function chosen_operation(editor)
     local text, terr = editor:text()
     if text == nil then
         return nil, tostring(terr)
@@ -1005,7 +1018,6 @@ local function graphql_of(editor)
     if parsed == nil then
         return nil, string.format("Line %d: %s", perr.line, perr.message)
     end
-    local path = editor:path()
     local op, op_text, why
     local sel = editor:selection()
     if sel ~= nil and sel.kind == "linear" and sel.text ~= nil and sel.text:match("%S")
@@ -1026,8 +1038,16 @@ local function graphql_of(editor)
     if op == nil then
         return nil, why
     end
-    if op.kind == "subscription" then
-        return nil, "Subscriptions are not supported yet"
+    return op, op_text, parsed, text
+end
+
+-- The operation of the editor to send.  Returns the file and the request for start(),
+-- the hooks of its scripts, and what to keep for its errors; nil and a
+-- message when it cannot go.
+local function graphql_of(editor)
+    local op, op_text, parsed, text = chosen_operation(editor)
+    if op == nil then
+        return nil, op_text
     end
     local path = editor:path()
     -- the scripts are those of the operation in the file
@@ -1113,63 +1133,10 @@ local function keep_pending(editor)
     end
 end
 
-local function send_graphql(editor)
-    if followed.unkept and followed.path == editor:path() then
-        -- those of the file are older than what the window shows
-        mc.ui.message(TITLE, "The variables are no JSON object, nothing is sent")
-        return
-    end
-    local path = editor:path()
-    keep_pending(editor)
-    local file, request, extra, graphql = graphql_of(editor)
-    if file == nil then
-        mc.ui.message(TITLE, request)
-        return
-    end
-    local started, err = start(file, request, dir_of(path), path, extra)
-    if started == nil then
-        if err ~= nil then
-            mc.ui.message(TITLE, err)
-        end
-        return
-    end
-    started.graphql = graphql
-    -- the windows of the REST client show the response when they are open
-    started.ui = ui.is_open()
-    current = started
-    if started.ui then
-        ui.busy(true)
-    end
-    mc.ui.status(TITLE .. ": " .. graphql.name .. "    F5 cancels")
-end
-
--- The errors of a response of GraphQL: decoded from its body, each with its
--- place in the files; nil when the body has none or is no JSON
-local function graphql_errors(done, body)
-    if body == nil or done.graphql == nil then
-        return nil
-    end
-    local roots = jsonparse.parse(body)
-    if roots == nil or roots[1] == nil then
-        return nil
-    end
-    local errs = gqlfile.errors(checks.value_of(roots[1]))
-    if errs == nil then
-        return nil
-    end
-    for _, e in ipairs(errs) do
-        local l = e.locations[1]
-        if l ~= nil then
-            e.place = gqlfile.locate(done.graphql.sent, l.line, l.column)
-        end
-    end
-    return errs
-end
-
 -- The errors in their window, at the bottom with the tabs of the response;
 -- the window goes when there are none
 local function show_errors(errs)
-    listed = {}
+    listed, live_errors = {}, nil
     if errs == nil or #errs == 0 then
         if errors_window ~= nil then
             viewer:call("close", { id = errors_window })
@@ -1202,6 +1169,114 @@ local function show_errors(errs)
     local r = viewer:call("open", { title = title, text = text, place = "bottom", size = 30,
                                     focus = false, cursorline = true })
     errors_window = r ~= nil and r.id or nil
+end
+
+-- Close the socket of a subscription, when it has one
+local function disconnect(s)
+    if s ~= nil and lives[s.id] ~= nil and not s.leaving then
+        s.leaving = true
+        http:call("cancel", { session = session, id = s.id })
+    end
+end
+
+local function disconnect_all()
+    for _, s in pairs(lives) do
+        disconnect(s)
+    end
+end
+
+-- A subscription started, beside those that are open: the window Events in front
+local function start_live(s)
+    lives[s.id] = s
+    gqllive.begin(s.live, feed, s.graphql.variables)
+    if not ui.is_open() then
+        rest_ui:call("open", { dir = s.dir, request = false })
+    end
+    if live_errors then
+        show_errors(nil)
+    end
+    ui.open_live(feed)
+    mc.ui.status(TITLE .. ": " .. s.graphql.name .. "    F5 disconnects")
+end
+
+-- The subscription that is open of the operation of the editor; nil when it is none
+local function live_here(editor)
+    local op = next(lives) ~= nil and chosen_operation(editor) or nil
+    if op == nil or op.kind ~= "subscription" then
+        return nil
+    end
+    for _, s in pairs(lives) do
+        if not s.leaving and s.path == editor:path() and s.graphql.operation == (op.name or "") then
+            return s
+        end
+    end
+    return nil
+end
+
+local function send_graphql(editor)
+    if followed.unkept and followed.path == editor:path() then
+        -- those of the file are older than what the window shows
+        mc.ui.message(TITLE, "The variables are no JSON object, nothing is sent")
+        return
+    end
+    local path = editor:path()
+    keep_pending(editor)
+    local file, request, extra, graphql = graphql_of(editor)
+    if file == nil then
+        mc.ui.message(TITLE, request)
+        return
+    end
+    local started, err = start(file, request, dir_of(path), path, extra)
+    if started == nil then
+        if err ~= nil then
+            mc.ui.message(TITLE, err)
+        end
+        return
+    end
+    started.graphql = graphql
+    if started.live ~= nil then
+        start_live(started)
+        return
+    end
+    -- the windows of the REST client show the response when they are open
+    started.ui = ui.is_open()
+    current = started
+    if started.ui then
+        ui.busy(true)
+    end
+    mc.ui.status(TITLE .. ": " .. graphql.name .. "    F5 cancels")
+end
+
+-- Close the subscription of the operation of the editor, when it is open
+local function close_live(editor)
+    local open = live_here(editor)
+    disconnect(open)
+    return open ~= nil
+end
+
+-- The errors of value, { errors = ... }, each with its place in the files; nil when it has none
+local function placed_errors(done, value)
+    local errs = gqlfile.errors(value)
+    for _, e in ipairs(errs or {}) do
+        local l = e.locations[1]
+        if l ~= nil then
+            e.place = gqlfile.locate(done.graphql.sent, l.line, l.column)
+        end
+    end
+    return errs
+end
+
+-- The errors of a response of GraphQL: decoded from its body, each with its
+-- place in the files; nil when the body has none or is no JSON
+local function graphql_errors(done, body)
+    if body == nil or done.graphql == nil then
+        return nil
+    end
+    local roots = jsonparse.parse(body)
+    if roots == nil or roots[1] == nil then
+        return nil
+    end
+    return placed_errors(done, checks.value_of(roots[1]))
 end
 
 -- The window of the variables shows those of the operation of the cursor, when it is another
@@ -1331,7 +1406,9 @@ rest_ui:on("event", function(args)
     local parsed = text ~= nil and gqlfile.parse(text) or nil
     local op = def_by_key(parsed, followed.key)
     if args.what == "variables_run" then
-        if current ~= nil then
+        if close_live(editor) then
+            return
+        elseif current ~= nil then
             mc.ui.status("GraphQL: a request is going")
         else
             send_graphql(editor)
@@ -1574,7 +1651,94 @@ end
 
 ------------------------------------------------------------------------
 
+-- What has come of the subscription s: the socket open, or texts
+local function live_received(s)
+    local live = s.live
+    local r = http:call("receive", { session = session, id = s.id })
+    if r == nil then
+        return
+    end
+    if r.opened and not s.greeted then
+        s.greeted = true
+        http:call("send", { session = session, id = s.id, text = live.says.init })
+    end
+    -- those the plugin had no room for came too
+    live.count = live.count + (r.dropped or 0)
+    local last
+    for _, text in ipairs(r.messages or {}) do
+        local answer, brought = gqllive.received(live, clean(text) or "")
+        if answer ~= nil then
+            http:call("send", { session = session, id = s.id, text = answer })
+        end
+        if brought ~= nil and brought.event ~= nil then
+            last = brought.event
+        elseif brought ~= nil then
+            -- the query is refused: its errors have their places in the file
+            show_errors(placed_errors(s, { errors = brought.errors }))
+            live_errors = s
+        end
+    end
+    -- the values of the last are offered for the filters, as those of a response
+    if last ~= nil then
+        lsp:call("request", { path = s.path, method = "gqlls/responseValues",
+                              params = { query = s.graphql.sent.query, body = last } })
+    end
+    -- the server has ended it, and may keep the socket: ours to close
+    if gqllive.over(live) then
+        disconnect(s)
+    end
+    ui.show_live(feed)
+end
+
+http:on("message", function(args)
+    if lives[args.id] ~= nil then
+        live_received(lives[args.id])
+    end
+end)
+
+-- A second of an open socket has gone: the time on the frame, there for one alone
+http:on("tick", function(args)
+    if lives[args.id] ~= nil and #feed.open == 1 then
+        ui.show_live_status(feed)
+    end
+end)
+
+-- The socket of a subscription has closed
+local function live_finished(s)
+    -- the last texts, when their signal comes with the end
+    live_received(s)
+    lives[s.id] = nil
+    local live = s.live
+    local result = http:call("result", { session = session, id = s.id })
+        or { state = "error", error = "no result" }
+    release(s.id)
+    if result.state == "cancelled" then
+        gqllive.finish(live, "CLOSED", "disconnected")
+    elseif result.state == "complete" then
+        gqllive.finish(live, "COMPLETED", "closed by the server")
+    else
+        gqllive.finish(live, "ERROR", result.error or result.error_kind or "?")
+    end
+    history_add { os.date("%Y-%m-%d %H:%M:%S"), live.state:lower(),
+        tostring(math.floor((result.total_ms or 0) + 0.5)) .. "ms",
+        s.request.method, without_query(s.display.url),
+        (s.path or "") .. ":" .. s.request.line, live.state, s.graphql.kind,
+        s.graphql.operation, history_variables(s.graphql.variables) }
+    ui.renew_history()
+    ui.show_live(feed)
+    if live_errors == s and errors_window ~= nil then
+        viewer:call("set_footer", { id = errors_window, footer = gqllive.status(live) })
+    end
+    if current == nil and next(lives) == nil then
+        mc.ui.status("")
+    end
+end
+
 http:on("finished", function(args)
+    if lives[args.id] ~= nil then
+        live_finished(lives[args.id])
+        return
+    end
     if current == nil or args.id ~= current.id then
         -- an old one of ours, replaced by a newer; or of another script
         release(args.id)
@@ -2164,6 +2328,9 @@ mc.macro {
         -- in the windows of the REST client F5 is theirs
         if (editor == nil and graphql == nil) or ui.focused() then
             return mc.PASS
+        end
+        if graphql ~= nil and close_live(graphql) then
+            return mc.CONSUME
         end
         if current ~= nil then
             cancel_current()
@@ -3012,7 +3179,9 @@ mc.macro {
         if editor == nil then
             return mc.CONSUME
         end
-        if current ~= nil then
+        if close_live(editor) then
+            return mc.CONSUME
+        elseif current ~= nil then
             cancel_current()
         else
             send_graphql(editor)
@@ -3283,6 +3452,8 @@ mc.macro {
         local file, request = graphql_of(editor)
         if file == nil then
             mc.ui.message(TITLE, request)
+        elseif request.live then
+            mc.ui.message(TITLE, "A subscription is a conversation: no command of curl does it")
         else
             local path = editor:path()
             copy_curl(file, request, dir_of(path), path)
@@ -3497,6 +3668,11 @@ ui.attach {
     cancel = function() cancel_current() end,
     response = function() return shown end,
     body_lines = function(result, body) return body_lines(result, body, true) end,
+    disconnect = disconnect_all,
+    clear_events = function()
+        gqllive.clear(feed)
+        ui.show_live(feed)
+    end,
     environment = function() return environment end,
     -- the variables of the environment chosen in dir: { name, value, secret }, by name
     environment_values = function(dir)

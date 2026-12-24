@@ -12,8 +12,9 @@
 --
 -- The lines "# @name ..." before the first definition are the head of the
 -- file: @endpoint URL, @header Name: value, @env NAME, @timeout N,
--- @no-redirect, @no-cookie-jar.  The blocks "# @pre {%" and "# @post {%" up
--- to "# %}" right after an operation are its scripts; every line of a block is a
+-- @no-redirect, @no-cookie-jar, @subscriptions URL (where the subscriptions
+-- go, else to @endpoint).  The blocks "# @pre {%" and "# @post {%" up to
+-- "# %}" right after an operation are its scripts; every line of a block is a
 -- comment, so that the file is GraphQL for the server and the language server,
 -- and a line of it is the text after "#" and one blank.  The variables are in
 -- a file of their own, <file>.var, below.
@@ -613,7 +614,8 @@ end
 
 -- The request of the REST client for an operation, as httpfile reads one:
 -- POST to the endpoint of the head, its headers and directives, the JSON of
--- GraphQL as the body.  Returns the file and the request for
+-- GraphQL as the body.  That of a subscription is live: gqllive makes a
+-- socket of it, and says the body there.  Returns the file and the request for
 -- httpfile.resolve; nil and a message when the head has no endpoint.
 function M.request(head, op, sent)
     if head.endpoint == nil or head.endpoint == "" then
@@ -640,9 +642,12 @@ function M.request(head, op, sent)
         body = body .. ', "variables": ' .. vars
     end
     body = body .. "}"
+    local live = op.kind == "subscription"
+    local sockets = head.directives.subscriptions
     local request = {
         name = op.name or "(anonymous)", first = op.line, last = op.last, line = op.line,
-        method = "POST", url = head.endpoint, headers = headers, directives = head.directives,
+        method = live and "GET" or "POST", live = live,
+        url = live and sockets ~= nil and sockets ~= "" and sockets or head.endpoint, headers = headers, directives = head.directives,
         checks = {}, body = body, body_line = op.line,
     }
     return { vars = {}, requests = { request } }, request

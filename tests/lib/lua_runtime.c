@@ -1827,6 +1827,12 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The subscriptions of GraphQL of the REST client */
+START_TEST (test_lua_rest_gqllive) { run_rest_check ("gqllive"); }
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The view of XML of the Preview and of the responses of rest: shared modules, as they ship,
    read by a script that checks them */
 START_TEST (test_lua_render_xml_view)
@@ -2454,6 +2460,7 @@ main (void)
     tcase_add_test (tc_core, test_lua_rest_httpfile);
     tcase_add_test (tc_core, test_lua_rest_gqlfile);
     tcase_add_test (tc_core, test_lua_rest_gqlschema);
+    tcase_add_test (tc_core, test_lua_rest_gqllive);
     tcase_add_test (tc_core, test_lua_package_settings_are_shown_on_request);
     tcase_add_test (tc_core, test_lua_runtime_loads_the_shipped_editor_scripts);
 
