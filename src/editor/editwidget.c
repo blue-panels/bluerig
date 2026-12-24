@@ -2911,6 +2911,12 @@ edit_dialog_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, voi
 
         result = edit_dialog_command_execute (h, parm);
 
+        /* A command of a script in the menu with the focus in a window that is no file: no file
+           window gets it below, and the window would not know it */
+        if (result == MSG_NOT_HANDLED && !edit_widget_is_editor (CONST_WIDGET (g->current->data))
+            && edit_runtime_menu_action (parm))
+            result = MSG_HANDLED;
+
         /* We forward any commands coming from the menu, and which haven't been
            handled by the dialog, to the focused WEdit window. */
         if (result == MSG_NOT_HANDLED

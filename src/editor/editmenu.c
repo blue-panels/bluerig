@@ -227,7 +227,18 @@ create_runtime_menu_entries (const char *menu_path)
 
         entry = menu_entry_new (action->label, MC_EDITOR_RUNTIME_ACTION_BASE + (long) i);
         if (action->shortcut != NULL)
-            menu_entry_set_shortcut (entry, action->shortcut);
+        {
+            char *label = NULL;
+
+            // as the entries of the editor have it: "Alt-P", not the name a script gave
+            if (tty_keyname_to_keycode (action->shortcut, &label) == 0 || label == NULL)
+            {
+                g_free (label);
+                label = g_strdup (action->shortcut);
+            }
+            menu_entry_set_shortcut (entry, label);
+            g_free (label);
+        }
         else
         {
             // a script with a command in the keymap: the key is that of the command
