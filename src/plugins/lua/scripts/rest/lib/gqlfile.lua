@@ -15,7 +15,8 @@
 -- @no-redirect, @no-cookie-jar.  The blocks "# @pre {%" and "# @post {%" up
 -- to "# %}" right after an operation are its scripts; every line of a block is a
 -- comment, so that the file is GraphQL for the server and the language server,
--- and a line of it is the text after "#" and one blank.
+-- and a line of it is the text after "#" and one blank.  The variables are in
+-- a file of their own, <file>.var, below.
 --
 -- The text is read by tokens, as GraphQL has them (October 2021, Lexical
 -- Tokens): a definition starts at the depth 0 of the brackets with query,
@@ -677,6 +678,227 @@ function M.errors(value)
         out[#out + 1] = item
     end
     return out
+end
+
+------------------------------------------------------------------------
+-- The file of variables beside a file of queries, <file>.var
+--
+--   {
+--     "Country": { "code": "CZ" },
+--     "Orders": {
+--       "first": 5
+--     }
+--   }
+--
+-- The variables of each operation by its name, "" for one without a name;
+-- the value of each as it was written, byte for byte.
+
+-- The place after the JSON value at pos of text, blanks before it skipped;
+-- nil when there is none.  Strict: no comments, no comma before a bracket
+local function json_after(text, pos, depth)
+    pos = text:find("[^ \t\r\n]", pos)
+    if pos == nil or depth > 200 then
+        return nil
+    end
+    local c = text:sub(pos, pos)
+    if c == '"' then
+        local i = pos + 1
+        while true do
+            i = text:find('[%c"\\]', i)
+            local e = i ~= nil and text:sub(i, i) or nil
+            if e == '"' then
+                return i + 1
+            elseif e ~= "\\" then
+                return nil
+            elseif text:find('^["\\/bfnrt]', i + 1) then
+                i = i + 2
+            elseif text:find("^u%x%x%x%x", i + 1) then
+                i = i + 6
+            else
+                return nil
+            end
+        end
+    elseif c == "{" or c == "[" then
+        local close = c == "{" and "}" or "]"
+        local i = text:find("[^ \t\r\n]", pos + 1)
+        if i ~= nil and text:sub(i, i) == close then
+            return i + 1
+        end
+        while i ~= nil do
+            if c == "{" then
+                i = text:sub(i, i) == '"' and json_after(text, i, depth + 1) or nil
+                i = i ~= nil and text:match("^[ \t\r\n]*:()", i) or nil
+            end
+            i = i ~= nil and json_after(text, i, depth + 1) or nil
+            i = i ~= nil and text:find("[^ \t\r\n]", i) or nil
+            local e = i ~= nil and text:sub(i, i) or nil
+            if e == close then
+                return i + 1
+            elseif e ~= "," then
+                return nil
+            end
+            i = text:find("[^ \t\r\n]", i + 1)
+        end
+        return nil
+    end
+    local word = text:match("^%-?[%w.+-]+", pos)
+    if word == nil then
+        return nil
+    end
+    local int, rest = word:match("^%-?(%d+)(.*)$")
+    local number = int ~= nil and (int == "0" or int:sub(1, 1) ~= "0")
+        and (rest:gsub("^%.%d+", ""):gsub("^[eE][+-]?%d+$", "")) == ""
+    if number or word == "true" or word == "false" or word == "null" then
+        return pos + #word
+    end
+    return nil
+end
+
+-- Whether text is one JSON object, what a file of variables keeps
+function M.is_json_object(text)
+    local stop = text:find("^%s*{") and json_after(text, 1, 0) or nil
+    return stop ~= nil and text:find("%S", stop) == nil
+end
+
+-- The end of the JSON value that starts at pos of text: the byte after it;
+-- nil when it does not end
+local function value_end(text, pos)
+    local depth, i, n = 0, pos, #text
+    while i <= n do
+        local c = text:sub(i, i)
+        if c == '"' then
+            i = i + 1
+            while i <= n and text:sub(i, i) ~= '"' do
+                if text:sub(i, i) == "\\" then
+                    i = i + 1
+                end
+                i = i + 1
+            end
+            if i > n then
+                return nil
+            end
+        elseif c == "{" or c == "[" then
+            depth = depth + 1
+        elseif c == "}" or c == "]" then
+            if depth == 0 then
+                return i
+            end
+            depth = depth - 1
+            if depth == 0 then
+                return i + 1
+            end
+        elseif c == "," and depth == 0 then
+            return i
+        end
+        i = i + 1
+    end
+    return depth == 0 and i or nil
+end
+
+-- The entries of the text of a file of variables: { names = { name... },
+-- values = { name = text } } in their order; nil and a message when it is
+-- no object of them
+function M.var_parse(text)
+    local out = { names = {}, values = {} }
+    local i = text:find("%S")
+    if i == nil then
+        return out
+    end
+    if text:sub(i, i) ~= "{" then
+        return nil, "the file of variables is no JSON object"
+    end
+    i = i + 1
+    while true do
+        i = text:find("%S", i)
+        if i == nil then
+            return nil, "the file of variables does not end"
+        end
+        local c = text:sub(i, i)
+        if c == "}" then
+            return out
+        elseif c == "," then
+            i = i + 1
+        elseif c == '"' then
+            local close = i + 1
+            while close <= #text and text:sub(close, close) ~= '"' do
+                if text:sub(close, close) == "\\" then
+                    close = close + 1
+                end
+                close = close + 1
+            end
+            local name = text:sub(i + 1, close - 1):gsub("\\(.)", "%1")
+            local colon = text:find("%S", close + 1)
+            if colon == nil or text:sub(colon, colon) ~= ":" then
+                return nil, "a name of the file of variables has no colon: " .. name
+            end
+            local start = text:find("%S", colon + 1)
+            local stop = start ~= nil and value_end(text, start) or nil
+            if stop == nil then
+                return nil, "the variables of " .. name .. " do not end"
+            end
+            local value = text:sub(start, stop - 1):gsub("%s+$", "")
+            -- the step var_format puts before the lines of a value after its first, taken off
+            local all = true
+            for line in value:gmatch("\n([^\n]*)") do
+                if line ~= "" and line:sub(1, 2) ~= "  " then
+                    all = false
+                end
+            end
+            if all then
+                value = value:gsub("\n  ", "\n")
+            end
+            if out.values[name] == nil then
+                out.names[#out.names + 1] = name
+            end
+            out.values[name] = value
+            i = stop
+        else
+            return nil, "the file of variables is no object of names"
+        end
+    end
+end
+
+-- The text of a file of variables: the names first in the order of order
+-- (the operations of the file of queries), then the others as they were
+function M.var_format(entries, order)
+    local seen, names = {}, {}
+    for _, n in ipairs(order or {}) do
+        if entries.values[n] ~= nil and not seen[n] then
+            seen[n] = true
+            names[#names + 1] = n
+        end
+    end
+    for _, n in ipairs(entries.names) do
+        if not seen[n] and entries.values[n] ~= nil then
+            seen[n] = true
+            names[#names + 1] = n
+        end
+    end
+    if #names == 0 then
+        return "{}\n"
+    end
+    local parts = {}
+    for _, n in ipairs(names) do
+        -- the lines of a value of more than one, a step in
+        local value = entries.values[n]:gsub("\n", "\n  ")
+        parts[#parts + 1] = "  " .. json_string(n) .. ": " .. value
+    end
+    return "{\n" .. table.concat(parts, ",\n") .. "\n}\n"
+end
+
+-- The entries with the variables of name set to value, or taken away
+-- (nil or blanks)
+function M.var_set(entries, name, value)
+    if value ~= nil and value:match("%S") then
+        value = value:gsub("%s+$", "")
+        if entries.values[name] == nil then
+            entries.names[#entries.names + 1] = name
+        end
+        entries.values[name] = value
+    else
+        entries.values[name] = nil
+    end
+    return entries
 end
 
 ------------------------------------------------------------------------

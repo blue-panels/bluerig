@@ -44,6 +44,13 @@
  *                  the gutter of the file, those marked before not; first 0: none, but the
  *                  gutter is there
  *    select_row    id: the cursor of the collections on that row, marked as the one shown
+ *    variables     operation, text: the window of the variables of an operation of GraphQL, in
+ *                  the row at the bottom; its text, when it is another.  show: made when it is
+ *                  not there, else nothing is; front: in front, with the focus
+ *    variables_offer  items, a list of { label, insert, detail, ask }: what may be written at
+ *                  the cursor of the window of the variables, as a list there; one with ask is
+ *                  not put in, the script hears "variables_ask" with it
+ *    variables_complete  as Ctrl-Space in the window of the variables
  *    set_tree      rows, a list of { id, parent, label, method, in_file, open }; title.  A row
  *                  open is opened, whether it was before or not.  A row in_file
  *                  is of a file the editor edits, a definition of GraphQL: Enter on it is "file",
@@ -66,8 +73,8 @@
  *
  *  Signal "event", what and the rest by what: open (dir), close, send (request),
  *  save (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command
- *  of curl pasted in the URL), graphql_window (id: collections, chosen in the menu
- *  Window and not open).
+ *  of curl pasted in the URL), graphql_window (id: collections or variables, chosen in
+ *  the menu Window and not open).
  *
  *  F4 in a field of several lines of the request puts its text in a file of a directory of its
  *  own and opens that file in the editor: the field is read only while the file is open, and
@@ -100,6 +107,7 @@
 #include "src/editor/edittree.h"
 
 #include "rest-window.h"
+#include "rest-vars.h"
 
 /*** global variables ****************************************************************************/
 
@@ -149,7 +157,8 @@ typedef struct
     GThread *ticker;
     gint ticker_stop;
     int tick_pipe[2];
-    char *shown_id;  // of the request in the window of the request: the cursor of the tree on it
+    char *shown_id;     // of the request in the window of the request: the cursor of the tree on it
+    rest_vars_t *vars;  // the window of the variables; NULL when it is not open
     gboolean graphql_kinds;  // the windows of GraphQL are in the menu Window
     char *dir;               // of the collections, given by open; NULL: that of bluerig -R
     int op_mark;             // the kind of mark of the lines of an operation of GraphQL; -1: none
@@ -952,6 +961,8 @@ rest_close (rest_t *r)
     rest_emit (r, "close", NULL, NULL);
     if (r->tree != NULL)
         (void) host->window_close (host, r->tree);
+    if (r->vars != NULL)
+        (void) host->window_close (host, r->vars);
     if (r->request != NULL)
         (void) host->window_close (host, r->request);
 }
@@ -1021,7 +1032,7 @@ rest_window_state (const rest_t *r, const void *window)
 static void *
 rest_window_of (const rest_t *r, const char *name)
 {
-    return strcmp (name, "collections") == 0 ? r->tree : NULL;
+    return strcmp (name, "collections") == 0 ? (void *) r->tree : (void *) r->vars;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1064,6 +1075,7 @@ rest_window_show (rest_t *r, const char *name)
     };
 
 REST_WINDOW_KIND (collections, "collections", N_ ("C&ollections"))
+REST_WINDOW_KIND (variables, "variables", N_ ("Var&iables"))
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -1074,6 +1086,7 @@ rest_graphql_kinds (rest_t *r)
         return;
     r->graphql_kinds = TRUE;
     r->host->window_kind (r->host, &rest_collections_kind, r);
+    r->host->window_kind (r->host, &rest_variables_kind, r);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1104,6 +1117,182 @@ rest_tree_follow (rest_t *r)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+/* The window of the variables tells the script: what, the text and, to complete, the offset */
+static void
+rest_vars_emit (rest_t *r, const char *what, const char *text, gsize offset)
+{
+    GVariantDict dict;
+
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "what", "s", what);
+    if (text != NULL)
+        g_variant_dict_insert (&dict, "text", "s", text);
+    g_variant_dict_insert (&dict, "offset", "x", (gint64) offset);
+    r->host->service_emit (r->host, REST_SERVICE, "event", g_variant_dict_end (&dict));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_changed (rest_vars_t *vars, const char *text, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_changed", text, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_complete (rest_vars_t *vars, const char *text, gsize offset, gboolean asked, void *data)
+{
+    (void) vars;
+    // by a character typed, what stands in the way of typing on is not offered
+    rest_vars_emit ((rest_t *) data, asked ? "variables_asked" : "variables_complete", text,
+                    offset);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_ask_server (rest_vars_t *vars, const char *ask, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_ask", ask, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_run (rest_vars_t *vars, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_run", NULL, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_destroyed (rest_vars_t *vars, void *data)
+{
+    rest_t *r = (rest_t *) data;
+
+    (void) vars;
+    r->vars = NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The window of the variables, made the first time in the row at the bottom; its title and text */
+static GVariant *
+rest_show_vars (rest_t *r, GVariant *args)
+{
+    mc_editor_host_t *host = r->host;
+    const char *operation = NULL, *text = NULL;
+    gboolean show = FALSE, front_too = FALSE;
+
+    rest_graphql_kinds (r);
+    (void) g_variant_lookup (args, "front", "b", &front_too);
+    (void) g_variant_lookup (args, "operation", "&s", &operation);
+    (void) g_variant_lookup (args, "text", "&s", &text);
+    (void) g_variant_lookup (args, "show", "b", &show);
+    // closed by the user, it does not come back with the next operation
+    if (r->vars == NULL && show && host->window_dock_bottom != NULL)
+    {
+        WRect area;
+        void *front = host->window_current != NULL ? host->window_current (host) : NULL;
+
+        host->window_area (host, &area);
+        area.lines = CLAMP (area.lines * 25 / 100, 5, 12);
+        r->vars = rest_vars_new (&area);
+        r->vars->changed = rest_vars_changed;
+        r->vars->complete = rest_vars_complete;
+        r->vars->ask = rest_vars_ask_server;
+        r->vars->run = rest_vars_run;
+        r->vars->destroyed = rest_vars_destroyed;
+        r->vars->data = r;
+        host->window_add (host, r->vars);
+        host->window_dock_bottom (host, r->vars, area.lines);
+        {
+            GPtrArray *first = g_ptr_array_new ();
+
+            // what is sent before what comes: the first of the tabs there
+            g_ptr_array_add (first, r->vars);
+            edit_dock_order (EDIT_DOCK_BOTTOM, first);
+            g_ptr_array_free (first, TRUE);
+            edit_dock_arrange (DIALOG (host->host_data));
+        }
+        // the file stays in front, with the focus
+        if (front != NULL)
+            host->window_show (host, front);
+    }
+    if (r->vars != NULL)
+    {
+        rest_vars_set (r->vars, operation, text != NULL ? text : "");
+        if (front_too)
+            host->window_show (host, r->vars);
+    }
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_vars_offers (rest_t *r, GVariant *args)
+{
+    GVariant *items = g_variant_lookup_value (args, "items", NULL);
+    GArray *offers = g_array_new (FALSE, TRUE, sizeof (rest_vars_offer_t));
+    guint i;
+
+    if (items != NULL && g_variant_is_container (items)
+        && !g_variant_is_of_type (items, G_VARIANT_TYPE_VARDICT))
+    {
+        GVariantIter iter;
+        GVariant *item;
+
+        g_variant_iter_init (&iter, items);
+        while ((item = g_variant_iter_next_value (&iter)) != NULL)
+        {
+            GVariant *d = rest_unbox (item);
+            rest_vars_offer_t o = { NULL, NULL, NULL, NULL };
+
+            if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
+            {
+                o.label = rest_dup_string (d, "label");
+                o.insert = rest_dup_string (d, "insert");
+                o.detail = rest_dup_string (d, "detail");
+                o.ask = rest_dup_string (d, "ask");
+            }
+            if (o.label != NULL)
+                g_array_append_val (offers, o);
+            else
+            {
+                g_free (o.insert);
+                g_free (o.detail);
+                g_free (o.ask);
+            }
+            g_variant_unref (d);
+            g_variant_unref (item);
+        }
+    }
+    if (items != NULL)
+        g_variant_unref (items);
+    if (r->vars != NULL)
+        rest_vars_offer (r->vars, (rest_vars_offer_t *) (void *) offers->data, offers->len);
+    for (i = 0; i < offers->len; i++)
+    {
+        rest_vars_offer_t *o = &g_array_index (offers, rest_vars_offer_t, i);
+
+        g_free (o->label);
+        g_free (o->insert);
+        g_free (o->detail);
+        g_free (o->ask);
+    }
+    g_array_free (offers, TRUE);
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 rest_set_request (rest_t *r, GVariant *args)
 {
@@ -1339,6 +1528,16 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     }
     if (args != NULL && strcmp (method, "mark_lines") == 0)
         return rest_mark_lines (r, args);
+    if (args != NULL && strcmp (method, "variables") == 0)
+        return rest_show_vars (r, args);
+    if (strcmp (method, "variables_complete") == 0)
+    {
+        if (r->vars != NULL)
+            rest_vars_complete_now (r->vars);
+        return rest_answer_empty ();
+    }
+    if (args != NULL && strcmp (method, "variables_offer") == 0)
+        return rest_vars_offers (r, args);
     if (args != NULL && strcmp (method, "select_row") == 0)
     {
         const char *id = NULL;

@@ -29,9 +29,10 @@
 -- F5 in a .graphql or .gql file sends the operation under the cursor, or
 -- the one selected, as a request of GraphQL: POST to the "# @endpoint" of
 -- the head of the file, with its "# @header" lines, the operation and the
--- fragments it needs, of the file and of the .graphql files beside it
--- (lib/gqlfile.lua tells the files).  The errors of the response are listed in
--- a window of their own: Enter on one goes to its place in the file.
+-- fragments it needs, of the file and of the .graphql files beside it, its
+-- variables of <file>.var (lib/gqlfile.lua tells the files).  The errors of the
+-- response are listed in a window of their own: Enter on one goes to its
+-- place in the file.
 
 local httpfile = require("httpfile")
 local gqlfile = require("gqlfile")
@@ -45,6 +46,7 @@ local curl = require("curl")
 local http = mc.service("http")
 local rest_ui = mc.service("rest-ui")
 local viewer = mc.service("viewer")
+local lsp = mc.service("lsp")
 
 local json_ok, jsonparse = pcall(require, "jsonparse")
 local jsonview_ok, jsonview = pcall(require, "jsonview")
@@ -56,6 +58,7 @@ local MAX_BODY = 16 * 1024 * 1024
 local CHUNK = 64 * 1024
 local MAX_ASKED = 16      -- the values asked for one request, at most
 local HISTORY_MAX = 500   -- the lines of the history kept
+local HISTORY_VARIABLES = 2000  -- bytes of the variables of one
 
 -- The ways to show a response, in the order Shift-F5 goes through them.
 local VIEWS = { "formatted", "raw", "head" }
@@ -369,6 +372,13 @@ end
 
 ------------------------------------------------------------------------
 -- The history: a line a request, tab between the fields
+
+-- The variables of an operation on one line of the history: a JSON has no line
+-- break but between its values.  Too long ones are not kept
+local function history_variables(text)
+    local line = text:gsub("%s*[\r\n]+%s*", " "):gsub("\t", " "):match("^%s*(.-)%s*$")
+    return #line <= HISTORY_VARIABLES and line or ""
+end
 
 local function history_add(entry)
     if history_file == nil then
@@ -847,6 +857,8 @@ end
 
 -- The scripts of the requests, made below
 local request_hooks, script_code, trust_scripts, load_scripts
+-- The response to a question for the values of a field, made below
+local values_response
 
 local function send(editor)
     local file = read_file_of(editor)
@@ -893,6 +905,56 @@ end
 
 ------------------------------------------------------------------------
 -- GraphQL
+
+-- The file of variables of a file of queries, <file>.var: the variables of
+-- its operations by their names (lib/gqlfile.lua tells it); the secrets in
+-- them as {{secret:NAME}}, of the .env of the directory
+local function var_path(path)
+    return path .. ".var"
+end
+
+-- Its entries: empty when there is none; nil and why when it does not read
+local function read_vars(path)
+    local text = read_text(var_path(path))
+    if text == nil then
+        return { names = {}, values = {} }
+    end
+    return gqlfile.var_parse(text)
+end
+
+-- The names of the operations of a file read, "" for one without a name, in their order
+local function operation_names(parsed)
+    local names = {}
+    for _, d in ipairs(parsed ~= nil and parsed.defs or {}) do
+        if d.kind ~= "fragment" and d.kind ~= "schema" then
+            names[#names + 1] = d.name or ""
+        end
+    end
+    return names
+end
+
+-- The variables of operation name set in the file of variables of path, or
+-- taken away; nil and why when it cannot be written
+local function write_vars(path, parsed, name, text)
+    local entries, err = read_vars(path)
+    if entries == nil then
+        return nil, var_path(path) .. ": " .. err
+    end
+    gqlfile.var_set(entries, name, text)
+    local f, werr = io.open(var_path(path), "w")
+    if f == nil then
+        return nil, tostring(werr)
+    end
+    f:write(gqlfile.var_format(entries, operation_names(parsed)))
+    f:close()
+    return true
+end
+
+-- The variables of an operation in the file of variables; nil when it has none there
+local function variables_of(path, d)
+    local entries = path ~= nil and read_vars(path) or nil
+    return entries ~= nil and entries.values[d.name or ""] or nil
+end
 
 -- The .graphql and .gql files of dir and of its directories one level down,
 -- but skip
@@ -970,6 +1032,11 @@ local function graphql_of(editor)
             op.pre, op.post = d.pre, d.post
         end
     end
+    local entries, verr = read_vars(path)
+    if entries == nil then
+        return nil, var_path(path) .. ": " .. verr
+    end
+    op.variables = entries.values[op.name or ""]
 
     local files = { { path = path, parsed = parsed } }
     for _, f in ipairs(graphql_files(dir_of(path), path)) do
@@ -994,15 +1061,56 @@ local function graphql_of(editor)
         return nil, herr
     end
     return file, request, extra, { sent = sent, name = op.name or "(anonymous)", kind = op.kind,
-                                   operation = op.name or "" }
+                                   operation = op.name or "", variables = op.variables or "" }
 end
 
 -- The file of GraphQL of the cursor, read when its text changes: the
 -- lines of its definition marked in the gutter, its row in the tree
-local followed = { path = nil, text = nil, parsed = nil, def = nil, editor = nil }
+-- (unkept: the window of the variables holds a text that is no JSON object, so not in the file;
+-- shown: its text; pending: variables were added to it, not in the file till they are sent or edited)
+local followed = { path = nil, text = nil, parsed = nil, def = nil, key = nil, editor = nil,
+                   unkept = false, shown = "", pending = false }
+local NO_JSON = "GraphQL: the variables are no JSON object yet, not kept"
+
+-- An operation of a file read, told apart from the others as the text changes: its kind,
+-- its name, and its place among those of that kind and name
+local function def_key(parsed, d)
+    local n = 0
+    for _, other in ipairs(parsed.defs) do
+        if other.kind == d.kind and other.name == d.name then
+            n = n + 1
+        end
+        if other == d then
+            break
+        end
+    end
+    return d.kind .. ":" .. (d.name or "") .. ":" .. n
+end
+
+local function def_by_key(parsed, key)
+    for _, d in ipairs(parsed ~= nil and parsed.defs or {}) do
+        if def_key(parsed, d) == key then
+            return d
+        end
+    end
+    return nil
+end
 
 local function send_graphql(editor)
+    if followed.unkept and followed.path == editor:path() then
+        -- those of the file are older than what the window shows
+        mc.ui.message(TITLE, "The variables are no JSON object, nothing is sent")
+        return
+    end
     local path = editor:path()
+    if followed.pending and followed.path == path then
+        -- what the window shows is what is sent
+        local parsed = gqlfile.parse(editor:text() or "")
+        local op = parsed ~= nil and def_by_key(parsed, followed.key) or nil
+        if op ~= nil and write_vars(path, parsed, op.name or "", followed.shown) then
+            followed.pending = false
+        end
+    end
     local file, request, extra, graphql = graphql_of(editor)
     if file == nil then
         mc.ui.message(TITLE, request)
@@ -1086,6 +1194,23 @@ local function show_errors(errs)
     errors_window = r ~= nil and r.id or nil
 end
 
+-- The window of the variables shows those of the operation of the cursor, when it is another
+local function show_variables(parsed, d)
+    local key = (d ~= nil and d.kind ~= "fragment" and d.kind ~= "schema") and def_key(parsed, d) or nil
+    if key == followed.key then
+        return
+    end
+    followed.key = key
+    followed.unkept, followed.pending, followed.shown = false, false, ""
+    if key == nil then
+        rest_ui:call("variables", { operation = "", text = "" })
+    else
+        followed.shown = variables_of(followed.path, d) or ""
+        rest_ui:call("variables", { operation = d.kind .. " " .. (d.name or "(anonymous)"),
+                                    text = followed.shown })
+    end
+end
+
 local function follow_cursor(editor, path)
     local text = editor:text()
     if text == nil then
@@ -1112,6 +1237,9 @@ local function follow_cursor(editor, path)
         end
     end
     followed.editor = editor
+    if parsed ~= nil then
+        show_variables(parsed, d)
+    end
     if d == followed.def then
         return
     end
@@ -1134,21 +1262,190 @@ mc.on("editor.open", function(ev)
     if not ui.is_open() then
         rest_ui:call("open", { dir = dir_of(ev.path), request = false })
     end
-    followed.def = nil
+    -- and the window of the variables, empty when the cursor is in no operation
+    followed.key, followed.def = nil, nil
+    rest_ui:call("variables", { operation = "", text = "", show = true })
     rest_ui:call("mark_lines", { path = ev.path, first = 0, last = 0 })
     if ev.editor ~= nil then
         follow_cursor(ev.editor, ev.path)
     end
 end)
 
-mc.on("editor.cursor", function(ev)
-    if is_graphql_file(ev.path) and ev.editor ~= nil then
-        follow_cursor(ev.editor, ev.path)
+-- The URI of a file, as the language server names it
+local function uri_of(path)
+    return "file://" .. path:gsub("[^%w/%-%._~]", function(c) return string.format("%%%02X", c:byte()) end)
+end
+
+-- The completion asked of the window of the variables: its id of the server, nil for none
+local variables_asked = nil
+
+-- The values of a field asked of the server of the file, by the query gqlls made for them
+local function ask_values(editor, path, parsed, query)
+    if current ~= nil then
+        mc.ui.status("GraphQL: a request is going")
+        return
+    end
+    local file, request = gqlfile.request(parsed.head, { name = "Values", line = 1, last = 1 },
+        { query = query })
+    local started, err
+    if file ~= nil then
+        request.environment = parsed.head.env
+        started, err = start(file, request, dir_of(path), path)
+    else
+        err = request
+    end
+    if started == nil then
+        if err ~= nil then
+            mc.ui.message("GraphQL", err)
+        end
+        return
+    end
+    started.values = { query = query, path = path }
+    current = started
+    mc.ui.status("GraphQL: asking for the values    F5 cancels")
+end
+
+-- What the window of the variables tells
+rest_ui:on("event", function(args)
+    local editor, path = followed.editor, followed.path
+    if editor == nil or path == nil or not tostring(args.what or ""):match("^variables_") then
+        return
+    end
+    local text = editor:text()
+    local parsed = text ~= nil and gqlfile.parse(text) or nil
+    local op = def_by_key(parsed, followed.key)
+    if args.what == "variables_run" then
+        if current ~= nil then
+            mc.ui.status("GraphQL: a request is going")
+        else
+            send_graphql(editor)
+        end
+    elseif op == nil then
+        mc.ui.status("GraphQL: put the cursor of the file in an operation")
+    elseif args.what == "variables_changed" then
+        -- into the file of variables, once it is JSON: a text being typed would spoil the file
+        local typed = args.text or ""
+        followed.shown, followed.pending = typed, false
+        followed.unkept = typed:match("%S") ~= nil and not gqlfile.is_json_object(typed)
+        if followed.unkept then
+            mc.ui.status(NO_JSON)
+            return
+        end
+        mc.ui.status("")
+        local ok, werr = write_vars(path, parsed, op.name or "", typed)
+        if not ok then
+            mc.ui.message("GraphQL", "The variables are not kept: " .. tostring(werr))
+            return
+        end
+    elseif args.what == "variables_ask" then
+        ask_values(editor, path, parsed, args.text)
+    elseif args.what == "variables_complete" or args.what == "variables_asked" then
+        local r = lsp:call("request", { path = path, method = "gqlls/variables", params = {
+            textDocument = { uri = uri_of(path) },
+            position = { line = op.line - 1, character = op.col - 1 },
+            variables = args.text or "", offset = args.offset or 0,
+            asked = args.what == "variables_asked",
+        } })
+        variables_asked = r ~= nil and r.id ~= 0 and r.id or nil
+        if variables_asked == nil then
+            mc.ui.status("GraphQL: no language server of GraphQL for the file")
+        end
     end
 end)
 
--- The line of the cursor is the same.  The name and the definitions of an operation being typed
--- wait till the cursor leaves them
+lsp:on("response", function(args)
+    if variables_asked == nil or args.id ~= variables_asked then
+        return
+    end
+    variables_asked = nil
+    if args.error ~= nil then
+        mc.ui.status("GraphQL: " .. args.error)
+        return
+    end
+    local roots = jsonparse.parse(args.json or "null")
+    local list = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    local items = {}
+    for _, i in ipairs(type(list) == "table" and list or {}) do
+        if type(i) == "table" and type(i.label) == "string" then
+            items[#items + 1] = { label = i.label,
+                                  insert = type(i.insertText) == "string" and i.insertText or i.label,
+                                  detail = type(i.detail) == "string" and i.detail or "",
+                                  ask = type(i.data) == "table" and type(i.data.ask) == "string"
+                                      and i.data.ask or nil }
+        end
+    end
+    if #items == 0 then
+        mc.ui.status("GraphQL: nothing to offer there")
+        return
+    end
+    rest_ui:call("variables_offer", { items = items })
+end)
+
+-- The variables the operation of the cursor must have and the window has not: asked of gqlls,
+-- which knows their types, and shown there with empty values
+local fill_asked = nil
+
+-- An operation of the history to be shown with its variables: { path, key, name, variables }
+local restoring = nil
+
+-- Its variables in their window, in front, once the cursor is in it; they go
+-- into the file of variables when they are sent or edited, not before
+local function apply_restored()
+    local r = restoring
+    if r == nil or followed.path ~= r.path or followed.key ~= r.key then
+        return
+    end
+    restoring = nil
+    followed.shown, followed.pending, followed.unkept = r.variables, r.variables ~= "", false
+    rest_ui:call("variables", { operation = r.name, text = r.variables, show = true, front = true })
+end
+
+local function fill_variables(editor, path)
+    local text, sel = editor:text(), editor:selection()
+    local op = def_by_key(followed.parsed, followed.key)
+    if op == nil or followed.unkept or text == nil or sel == nil or sel.cursor == nil
+        or not text:sub(op.s, op.e):find("$", 1, true) then
+        return
+    end
+    local r = lsp:call("request", { path = path, method = "gqlls/variablesFill", params = {
+        text = text, offset = sel.cursor.offset, variables = followed.shown,
+    } })
+    fill_asked = r ~= nil and r.id ~= 0
+        and { id = r.id, path = path, key = followed.key, shown = followed.shown } or nil
+end
+
+lsp:on("response", function(args)
+    local asked = fill_asked
+    if asked == nil or args.id ~= asked.id then
+        return
+    end
+    fill_asked = nil
+    local roots = args.error == nil and jsonparse.parse(args.json or "null") or nil
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    local new = type(answer) == "table" and answer.variables or nil
+    -- the window has changed meanwhile: nothing
+    if type(new) ~= "string" or asked.path ~= followed.path or asked.key ~= followed.key
+        or asked.shown ~= followed.shown then
+        return
+    end
+    local op = def_by_key(followed.parsed, followed.key)
+    if op == nil then
+        return
+    end
+    followed.shown, followed.pending = new, true
+    rest_ui:call("variables", { operation = op.kind .. " " .. (op.name or "(anonymous)"), text = new })
+end)
+
+mc.on("editor.cursor", function(ev)
+    if is_graphql_file(ev.path) and ev.editor ~= nil then
+        follow_cursor(ev.editor, ev.path)
+        apply_restored()
+        fill_variables(ev.editor, ev.path)
+    end
+end)
+
+-- A variable defined by a completion, the cursor in the selection: the line of the cursor is the
+-- same.  The name and the definitions of an operation being typed wait till the cursor leaves them
 mc.on("editor.change", function(ev)
     if not is_graphql_file(ev.path) or ev.editor == nil or ev.path ~= followed.path then
         return
@@ -1167,6 +1464,7 @@ mc.on("editor.change", function(ev)
         return
     end
     follow_cursor(ev.editor, ev.path)
+    fill_variables(ev.editor, ev.path)
 end)
 
 mc.on("editor.save", function(ev)
@@ -1268,6 +1566,18 @@ http:on("finished", function(args)
     end
     local done = current
     current = nil
+    if done.values ~= nil then
+        local result = http:call("result", { session = session, id = done.id })
+        local body = nil
+        if result ~= nil and result.state ~= "cancelled" and (result.status or 0) > 0 then
+            body = read_body(done.id, result.body_size)
+        end
+        release(done.id)
+        mc.ui.status("")
+        values_response(done, result or { state = "error", error = "no result" }, body)
+        return
+    end
+
     local result, err = http:call("result", { session = session, id = done.id })
     if result == nil then
         mc.ui.status(TITLE .. ": " .. tostring(err))
@@ -1295,6 +1605,11 @@ http:on("finished", function(args)
     local errs = nil
     if done.graphql ~= nil and result.state == "complete" then
         errs = graphql_errors(done, body)
+        -- the values in it are offered for the filters: gqlls keeps them, in memory alone
+        if body ~= nil and result.status < 400 then
+            lsp:call("request", { path = done.path, method = "gqlls/responseValues",
+                                  params = { query = done.graphql.sent.query, body = body } })
+        end
         verdicts[#verdicts + 1] = { line = done.request.line, text = "GraphQL errors",
                                     ok = errs == nil or #errs == 0,
                                     why = errs ~= nil and (#errs .. " in the response") or nil }
@@ -1305,11 +1620,13 @@ http:on("finished", function(args)
         done.request.method, without_query(done.display.url),
         (done.path or "") .. ":" .. done.request.line }
     if done.graphql ~= nil then
-        -- what tells one request of GraphQL from another, and brings it back
+        -- what tells one request of GraphQL from another, and brings it back: the variables as they
+        -- were written, {{secret:NAME}} for a secret
         entry[#entry + 1] = result.state == "complete"
             and ui.outcome(result.status, errs ~= nil and #errs or 0) or result.state:upper()
         entry[#entry + 1] = done.graphql.kind
         entry[#entry + 1] = done.graphql.operation
+        entry[#entry + 1] = history_variables(done.graphql.variables)
     end
     history_add(entry)
 
@@ -1363,7 +1680,8 @@ viewer:on("closed", function(args)
     end
 end)
 
--- Enter on a row of the history: the cursor in the operation
+-- Enter on a row of the history: the cursor in the operation, its variables
+-- of then in their window
 local function restore_request(entry)
     if entry == nil then
         mc.ui.message(TITLE, "Only a request of GraphQL is brought back from the history")
@@ -1384,11 +1702,14 @@ local function restore_request(entry)
             (entry.path or "?"):match("[^/]*$")))
         return
     end
+    restoring = { path = entry.path, key = def_key(parsed, op), name = entry.kind .. " " .. name,
+                  variables = entry.variables }
     rest_ui:call("show_file", { path = entry.path, line = op.line, column = op.col })
     -- the file in front already: no event of its cursor may come
     local editor = mc.editor.current()
     if editor ~= nil and editor:path() == entry.path then
         follow_cursor(editor, entry.path)
+        apply_restored()
     end
 end
 
@@ -1762,6 +2083,11 @@ local function choose_environment(editor, in_dir)
     end
     environment = names[tonumber(r.values.env:sub(2)) or 0]
     environment_dir = environment ~= nil and dir or nil
+    local path = editor ~= nil and editor:path() or nil
+    if is_graphql_file(path) then
+        -- another server, other values
+        lsp:call("notify", { path = path, method = "gqlls/forgetValues", params = {} })
+    end
     mc.ui.status(TITLE .. ": environment " .. (environment or "none"))
     -- the collections show it, with its values
     ui.reload()
@@ -2024,6 +2350,37 @@ local function graphql_message(text)
     mc.ui.message("GraphQL", table.concat(out, "\n"))
 end
 
+-- The values asked for: told to gqlls, then offered in the window of the variables
+local values_told = nil
+
+values_response = function(done, result, body)
+    if result.state == "cancelled" then
+        return
+    end
+    if result.state ~= "complete" or result.status >= 400 or body == nil then
+        graphql_message("The values did not come: " .. (result.state ~= "complete"
+            and (result.error or result.state or "?") or string.format("HTTP %d", result.status or 0)))
+        return
+    end
+    local r = lsp:call("request", { path = done.values.path, method = "gqlls/responseValues",
+                                    params = { query = done.values.query, body = body } })
+    values_told = r ~= nil and r.id ~= 0 and r.id or nil
+end
+
+lsp:on("response", function(args)
+    if values_told == nil or args.id ~= values_told then
+        return
+    end
+    values_told = nil
+    local roots = args.error == nil and jsonparse.parse(args.json or "null") or nil
+    local answer = roots ~= nil and roots[1] ~= nil and checks.value_of(roots[1]) or nil
+    if type(answer) == "table" and (tonumber(answer.types) or 0) > 0 then
+        rest_ui:call("variables_complete", {})
+    else
+        graphql_message(args.error or "The server gave no values")
+    end
+end)
+
 ------------------------------------------------------------------------
 -- The menu GraphQL
 
@@ -2034,6 +2391,41 @@ local function graphql_command_editor(ev)
         mc.ui.message("GraphQL", "Not a .graphql or .gql file")
     end
     return editor
+end
+
+-- The variables of the operation of the cursor in the window of the variables;
+-- an empty entry of it in the file of variables when it has none
+local function edit_variables(editor)
+    local text = editor:text()
+    if text == nil then
+        return
+    end
+    local parsed, perr = gqlfile.parse(text)
+    if parsed == nil then
+        mc.ui.message("GraphQL", string.format("Line %d: %s", perr.line, perr.message))
+        return
+    end
+    local sel = editor:selection()
+    local op, why = gqlfile.at(parsed, sel ~= nil and sel.cursor ~= nil and (sel.cursor.offset + 1) or 1)
+    if op == nil then
+        mc.ui.message("GraphQL", why)
+        return
+    end
+    local path = editor:path()
+    if variables_of(path, op) == nil then
+        local ok, werr = write_vars(path, parsed, op.name or "", "{}")
+        if not ok then
+            graphql_message("The variables are not kept: " .. tostring(werr))
+            return
+        end
+    end
+    followed.key = nil
+    followed.path = path
+    rest_ui:call("variables", { operation = op.kind .. " " .. (op.name or "(anonymous)"),
+                                text = variables_of(path, op) or "", show = true })
+    followed.key = def_key(parsed, op)
+    followed.shown = variables_of(path, op) or ""
+    followed.unkept, followed.pending = false, false
 end
 
 -- The windows of GraphQL chosen in the menu Window, not open yet
@@ -2052,6 +2444,11 @@ rest_ui:on("event", function(args)
     local path = editor:path()
     if args.id == "collections" then
         rest_ui:call("open", { dir = dir_of(path), request = false })
+    elseif args.id == "variables" then
+        followed.key = nil
+        rest_ui:call("variables", { operation = "", text = "", show = true })
+        follow_cursor(editor, path)
+        fill_variables(editor, path)
     end
 end)
 
@@ -2069,6 +2466,19 @@ mc.macro {
             cancel_current()
         else
             send_graphql(editor)
+        end
+        return mc.CONSUME
+    end,
+}
+
+mc.macro {
+    id = "graphql-variables",
+    area = "editor",
+    description = "Show the variables of the GraphQL operation under the cursor, of <file>.var, made when it has none",
+    action = function(ev)
+        local editor = graphql_command_editor(ev)
+        if editor ~= nil then
+            edit_variables(editor)
         end
         return mc.CONSUME
     end,
@@ -2363,8 +2773,8 @@ mc.macro {
 -- The windows of the REST client (lib/ui.lua)
 
 -- The history, the last first: the lines of its tab, and what each is of,
--- for Enter there.  An operation of GraphQL by its outcome and its name: its
--- method and its address say nothing
+-- for Enter there.  An operation of GraphQL by its outcome, its name and its
+-- variables: its method and its address say nothing
 local function history_lines()
     local text = history_file ~= nil and read_text(history_file) or ""
     local lines, today = {}, os.date("%Y-%m-%d ")
@@ -2375,11 +2785,12 @@ local function history_lines()
             f[#f + 1] = part
         end
         local shown_line = line:gsub("\t", "  ")
-        if #f >= 9 then
+        if #f >= 10 then
             local when = f[1]:sub(1, #today) == today and f[1]:sub(#today + 1, -4) or f[1]:sub(6, -4)
-            shown_line = string.format("%-11s  %-9s  %-24s  %8s", when, f[7],
-                f[9] ~= "" and f[9] or "(anonymous)", (f[3]:gsub("ms$", " ms")))
-            history_shown[#lines + 1] = { path = f[6]:match("^(.*):%d+$"), kind = f[8], name = f[9] }
+            shown_line = string.format("%-11s  %-9s  %-24s  %8s  %s", when, f[7],
+                f[9] ~= "" and f[9] or "(anonymous)", (f[3]:gsub("ms$", " ms")), f[10])
+            history_shown[#lines + 1] = { path = f[6]:match("^(.*):%d+$"), kind = f[8], name = f[9],
+                                          variables = f[10] }
         end
         lines[#lines + 1] = shown_line
     end

@@ -142,6 +142,35 @@ http_call (void *data, const char *method, GVariant *args, GError **error)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+/* The service "lsp": a request asked gets the id 7, notifications are taken */
+/* --------------------------------------------------------------------------------------------- */
+
+static char *lsp_asked = NULL;   // the method of the last request
+static char *lsp_params = NULL;  // its parameters, as g_variant_print () has them
+
+static GVariant *
+lsp_call (void *data, const char *method, GVariant *args, GError **error)
+{
+    GVariantDict d;
+
+    (void) data;
+    (void) error;
+    g_variant_dict_init (&d, NULL);
+    if (strcmp (method, "request") == 0)
+    {
+        const char *name = NULL;
+
+        (void) g_variant_lookup (args, "method", "&s", &name);
+        g_free (lsp_asked);
+        lsp_asked = g_strdup (name);
+        g_free (lsp_params);
+        lsp_params = g_variant_print (args, FALSE);
+        g_variant_dict_insert (&d, "id", "t", (guint64) 7);
+    }
+    return g_variant_dict_end (&d);
+}
+
+/* --------------------------------------------------------------------------------------------- */
 
 /* The requests sent get their responses, and those the responses send */
 static void
@@ -190,6 +219,7 @@ setup (void)
     sent = g_ptr_array_new_with_free_func (g_free);
     finished = 0;
     ck_assert (mc_service_register ("http", http_call, NULL, &error));
+    ck_assert (mc_service_register ("lsp", lsp_call, NULL, &error));
     (void) mc_editor_plugin_add (mc_editor_plugin_register ());
     lua_load ();
 }
@@ -202,6 +232,9 @@ teardown (void)
     editor_teardown ();
     mc_runtime_plugins_shutdown ();
     mc_service_unregister ("http");
+    mc_service_unregister ("lsp");
+    g_free (lsp_asked);
+    lsp_asked = NULL;
     g_ptr_array_free (sent, TRUE);
     g_free (body);
     body = NULL;
@@ -426,6 +459,9 @@ static const char shop[] =
     "# @post {%\n"
     "# %}\n";
 
+/* The variables of its operation, in the file beside it */
+static const char shop_var[] = "{\n  \"Orders\": { \"first\": 5 }\n}\n";
+
 /* A .graphql file in the editor, an action of rest on it */
 static void
 graphql_action (const char *name, const char *text, const char *action)
@@ -450,12 +486,13 @@ graphql_action (const char *name, const char *text, const char *action)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* F5 in a .graphql file: the operation, the fragment of the file beside it */
+/* F5 in a .graphql file: the operation, the fragment of the file beside it, its variables */
 START_TEST (test_graphql_send)
 {
     put ("fragments.gql",
          "fragment OrderFields on Order { id ...Money }\n"
          "fragment Money on Order { total }\n");
+    put ("shop.graphql.var", shop_var);
     graphql_action ("shop.graphql", shop, "rest:send-request");
     ck_assert_int_eq (sent->len, 1);
     ck_assert_str_eq (g_ptr_array_index (sent, 0), "http://h/graphql");
@@ -464,7 +501,7 @@ START_TEST (test_graphql_send)
                       "{\"query\": \"query Orders($first: Int) { orders(first: $first) { "
                       "...OrderFields } }\\nfragment Money on Order { total }\\n"
                       "fragment OrderFields on Order { id ...Money }\", "
-                      "\"operationName\": \"Orders\"}");
+                      "\"operationName\": \"Orders\", \"variables\": { \"first\": 5 }}");
     // the response goes to the tabs of the client, opened with the file; the viewer, a
     // module, is not in the test
     reply = "{\"data\": null, \"errors\": [{\"message\": \"Cannot query field\", "
@@ -651,6 +688,20 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* GraphQL > Variables: the block made after the operation of the cursor, the cursor in it; asked
+   again, the cursor goes to the block there is */
+START_TEST (test_graphql_variables)
+{
+    // GraphQL > Variables: an empty entry of the operation in the file of variables, the file of
+    // queries as it was
+    graphql_action ("v.graphql", "query Q { a }\n\nquery R { b }\n", "rest:graphql-variables");
+    ck_shown ("|query Q  ");
+    ck_file_text ("v.graphql.var", "{\n  \"Q\": {}\n}\n");
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The window of a title among those of the editor, with the focus */
 static WEditWindow *
 window_titled (const char *start)
@@ -678,6 +729,21 @@ window_titled (const char *start)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* What gqlls answers the last request */
+static void
+lsp_answer (const char *json)
+{
+    GVariantDict dict;
+
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "id", "t", (guint64) 7);
+    g_variant_dict_insert (&dict, "json", "s", json);
+    mc_service_emit ("lsp", "response", g_variant_dict_end (&dict));
+    idle ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* the environment chosen, with its values, at the end of the collections */
 START_TEST (test_graphql_environment)
 {
@@ -688,6 +754,165 @@ START_TEST (test_graphql_environment)
     ck_assert (answered ());
     ck_shown ("Environment dev");
     ck_shown ("base  http://h");
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* the window of the variables: those of the operation of the cursor; typed there, they go into the
+   block of the operation in the file; F5 there sends it */
+START_TEST (test_graphql_variables_window)
+{
+    edit_arg_t *arg;
+    char *path;
+
+    put ("v.graphql",
+         "# @endpoint http://h/graphql\n"
+         "\n"
+         "query Orders($first: Int) { orders(first: $first) { id } }\n"
+         "\n"
+         "query Other { b }\n");
+    put ("v.graphql.var", "{\n  \"Orders\": { \"first\": 5 }\n}\n");
+    editor_start ();
+    events_publish_runtime_startup ();
+    path = g_build_filename (top, "v.graphql", (char *) NULL);
+    arg = edit_arg_new (path, 0);
+    ck_assert (edit_load_file_from_filename (dlg, arg));
+    edit_arg_free (arg);
+    g_free (path);
+    idle ();
+    ck_shown ("Variables");
+    // the cursor into the first operation: its variables
+    key (KEY_DOWN);
+    key (KEY_DOWN);
+    idle ();
+    ck_shown ("|query Orders  ");
+    ck_shown ("{ \"first\": 5 }");
+    // into the other: none
+    key (KEY_DOWN);
+    key (KEY_DOWN);
+    idle ();
+    ck_shown ("|query Other  ");
+    // typed in the window: into the file of variables, the file of queries as it was
+    (void) window_titled ("Variables");
+    type ("{\"a\": 1}");
+    idle ();
+    ck_file_text ("v.graphql.var",
+                  "{\n  \"Orders\": { \"first\": 5 },\n  \"Other\": {\"a\": 1}\n}\n");
+    // completion: the language server asked, what it offers a list, the one chosen put in
+    key (KEY_LEFT);
+    type (", ");
+    key (XCTRL (' '));
+    ck_assert_str_eq (lsp_asked, "gqlls/variables");
+    answer ("Variables", T_ENTER);
+    {
+        GVariantDict d;
+
+        g_variant_dict_init (&d, NULL);
+        g_variant_dict_insert (&d, "id", "t", (guint64) 7);
+        g_variant_dict_insert (
+            &d, "json", "s",
+            "[{\"label\": \"b\", \"insertText\": \"\\\"b\\\": \", \"detail\": \"Int\"}]");
+        mc_service_emit ("lsp", "response", g_variant_dict_end (&d));
+    }
+    idle ();
+    ck_assert (answered ());
+    // no JSON yet: the file as it was; JSON again, kept
+    ck_file_text ("v.graphql.var",
+                  "{\n  \"Orders\": { \"first\": 5 },\n  \"Other\": {\"a\": 1}\n}\n");
+    type ("2");
+    idle ();
+    ck_file_text ("v.graphql.var",
+                  "{\n  \"Orders\": { \"first\": 5 },\n  \"Other\": {\"a\": 1, \"b\": 2}\n}\n");
+    // F5 there: the operation sent
+    key (KEY_F (5));
+    idle ();
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert (
+        strstr (sent_body, "\"operationName\": \"Other\", \"variables\": {\"a\": 1, \"b\": 2}")
+        != NULL);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* the variables an operation must have come into the window, as gqlls tells them; F5 keeps and
+   sends them as they are shown */
+START_TEST (test_graphql_variables_filled)
+{
+    edit_arg_t *arg;
+    char *path;
+
+    put ("f.graphql", "# @endpoint http://h/graphql\nquery One($code: ID!) { a }\n");
+    editor_start ();
+    events_publish_runtime_startup ();
+    path = g_build_filename (top, "f.graphql", (char *) NULL);
+    arg = edit_arg_new (path, 0);
+    ck_assert (edit_load_file_from_filename (dlg, arg));
+    edit_arg_free (arg);
+    g_free (path);
+    idle ();
+    key (KEY_DOWN);
+    idle ();
+    ck_shown ("|query One  ");
+    ck_assert_str_eq (lsp_asked, "gqlls/variablesFill");
+    lsp_answer ("{\"variables\": \"{ \\\"code\\\": \\\"\\\" }\"}");
+    ck_shown ("{ \"code\": \"\" }");
+    // looking at an operation writes nothing
+    ck_file_text ("f.graphql.var", "");
+    key (KEY_F (5));
+    idle ();
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_ptr_nonnull (strstr (sent_body, "\"variables\": { \"code\": \"\" }"));
+    ck_file_text ("f.graphql.var", "{\n  \"One\": { \"code\": \"\" }\n}\n");
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Ctrl-Space where the values are not known: the server asked for them by the user, then offered;
+   the values of every response are told to gqlls */
+START_TEST (test_graphql_values)
+{
+    graphql_action (
+        "n.graphql",
+        "# @endpoint http://h/graphql\nquery Q($c: ID!) { continent(code: $c) { a } }\n",
+        "rest:graphql-collections");
+    key (KEY_DOWN);
+    idle ();
+    (void) window_titled ("Variables");
+    type ("{\"c\": \"\"}");
+    // by a character typed no list is asked for that would be in the way
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'asked': <false>"));
+    key (KEY_LEFT);
+    key (KEY_LEFT);
+    key (XCTRL (' '));
+    ck_assert_str_eq (lsp_asked, "gqlls/variables");
+    ck_assert_ptr_nonnull (strstr (lsp_params, "'asked': <true>"));
+    answer ("Variables", T_ENTER);
+    lsp_answer ("[{\"label\": \"Ask the server\", \"insertText\": \"\", "
+                "\"data\": {\"ask\": \"query Values { x { code } }\"}}]");
+    ck_assert (answered ());
+    ck_assert_int_eq (sent->len, 1);
+    ck_assert_ptr_nonnull (strstr (sent_body, "query Values { x { code } }"));
+    // nothing went in
+    ck_shown ("{\"c\": \"\"}");
+    reply = "{\"data\": {\"x\": [{\"code\": \"EU\"}]}}";
+    respond ();
+    ck_assert_str_eq (lsp_asked, "gqlls/responseValues");
+    ck_assert_ptr_nonnull (strstr (lsp_params, "query Values"));
+    lsp_answer ("{\"types\": 1}");
+    ck_assert_str_eq (lsp_asked, "gqlls/variables");
+    answer ("Variables", T_ENTER);
+    lsp_answer ("[{\"label\": \"EU\", \"insertText\": \"EU\", \"detail\": \"Europe\"}]");
+    ck_assert (answered ());
+    ck_shown ("{\"c\": \"EU\"}");
+    // the operation itself: its values are kept too
+    key (KEY_F (5));
+    idle ();
+    respond ();
+    ck_assert_str_eq (lsp_asked, "gqlls/responseValues");
+    ck_assert_ptr_nonnull (strstr (lsp_params, "continent(code: $c)"));
 }
 END_TEST
 
@@ -720,13 +945,30 @@ START_TEST (test_graphql_windows)
     put ("w.graphql", "query A { a }\n\nquery B { b }\n");
     editor_start ();
     events_publish_runtime_startup ();
-    ck_assert_ptr_null (window_kind ("rest.collections", &data));
+    ck_assert_ptr_null (window_kind ("rest.variables", &data));
     path = g_build_filename (top, "w.graphql", (char *) NULL);
     arg = edit_arg_new (path, 0);
     ck_assert (edit_load_file_from_filename (dlg, arg));
     edit_arg_free (arg);
     g_free (path);
     idle ();
+    ck_shown ("|query A  ");
+
+    kind = window_kind ("rest.variables", &data);
+    ck_assert_ptr_nonnull (kind);
+    ck_assert_int_eq (kind->state (data), MC_EP_WINDOW_OPEN);
+    kind->show (data);
+    ck_assert_int_eq (kind->state (data), MC_EP_WINDOW_FOCUSED);
+    kind->close (data);
+    idle ();
+    ck_assert_int_eq (kind->state (data), MC_EP_WINDOW_CLOSED);
+    key (KEY_DOWN);
+    key (KEY_DOWN);
+    idle ();
+    ck_assert (!shown ("[Variables]"));
+    kind->show (data);
+    idle ();
+    ck_shown ("|query B  ");
 
     kind = window_kind ("rest.collections", &data);
     ck_assert_ptr_nonnull (kind);
@@ -756,6 +998,48 @@ click (int y, int x)
     (void) WIDGET (dlg)->mouse_handler (WIDGET (dlg), &event);
     idle ();
 }
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* the window of the variables among the tabs of the row at the bottom: the tabs are on its frame
+   too, a click on one goes back */
+START_TEST (test_graphql_variables_tabs)
+{
+    static const edit_tree_ops_t ops = { 0 };
+    WEditWindow *other;
+    const mc_ep_window_kind_t *kind;
+    void *data = NULL;
+    int y = 0, x = 0, after = 0;
+
+    graphql_action ("shop.graphql", "query Orders { a }\n", "rest:graphql-variables");
+    // alone: its title and the buttons of a window
+    ck_shown ("[Variables]");
+    // the viewer of the response, a module, is not in the test: another window in its place
+    other = EDIT_WINDOW (edit_tree_new ("Response", &ops, NULL));
+    edit_window_add (dlg, other);
+    edit_dock_add (other, EDIT_DOCK_BOTTOM, 6);
+    idle ();
+    ck_assert (!shown ("|{}"));
+    ck_assert (screen_find ("[ Variables ]", &y, &x));
+    click (y, x + 3);
+    ck_shown ("|{}");
+    ck_shown ("[ Variables ]");
+    ck_assert (screen_find ("[ Response ]", &y, &x));
+    click (y, x + 3);
+    ck_assert (!shown ("|{}"));
+    ck_shown ("[ Variables ]");
+
+    // made when the response is there already, it is the first tab all the same
+    kind = window_kind ("rest.variables", &data);
+    kind->close (data);
+    idle ();
+    kind->show (data);
+    idle ();
+    ck_assert (screen_find ("[ Variables ]", &y, &x));
+    ck_assert (screen_find ("[ Response ]", &y, &after));
+    ck_assert_int_lt (x, after);
+}
+END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -826,13 +1110,15 @@ viewer_call (void *data, const char *method, GVariant *args, GError **error)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* the history has the operations by their names, and their outcome; Enter on one goes to it */
+/* the history has the operations by their names, their outcome and their variables; Enter on one
+   brings its variables back, not into the file of them */
 START_TEST (test_graphql_history)
 {
     GVariantDict d;
     GError *error = NULL;
 
     ck_assert (mc_service_register ("viewer", viewer_call, NULL, &error));
+    put ("i.graphql.var", "{\n  \"Orders\": { \"first\": 5 }\n}\n");
     graphql_action (
         "i.graphql",
         "# @endpoint http://h/graphql\nquery Orders($first: Int) { a }\nquery B { b }\n",
@@ -845,17 +1131,26 @@ START_TEST (test_graphql_history)
     respond ();
     ck_assert_ptr_nonnull (history_text);
     ck_assert_ptr_nonnull (strstr (history_text, "ERRORS     Orders "));
-    // the cursor in the other operation
+    ck_assert_ptr_nonnull (strstr (history_text, "{ \"first\": 5 }"));
+    // the variables changed since, the cursor in the other operation
+    (void) window_titled ("Variables");
+    key (KEY_END);
+    key (KEY_LEFT);
+    key (KEY_LEFT);
+    type ("7");
+    idle ();
+    ck_file_text ("i.graphql.var", "{\n  \"Orders\": { \"first\": 57 }\n}\n");
     click (4, 10);
-    ck_shown (" 3/4 ");
+    ck_shown ("|query B  ");
     g_variant_dict_init (&d, NULL);
     g_variant_dict_insert (&d, "id", "x", history_id);
     g_variant_dict_insert (&d, "line", "x", (gint64) 0);
     mc_service_emit ("viewer", "activate", g_variant_dict_end (&d));
     idle ();
-    ck_shown (" 2/4 ");
+    ck_shown ("|query Orders  ");
+    ck_shown ("|{ \"first\": 5 }");
+    ck_file_text ("i.graphql.var", "{\n  \"Orders\": { \"first\": 57 }\n}\n");
     // the menu of a script works from a window that is no file too: the operation run
-    (void) collections ();
     {
         int i;
 
@@ -867,8 +1162,8 @@ START_TEST (test_graphql_history)
         key ('\n');
     }
     idle ();
-    ck_assert_int_eq (sent->len, 2);
-    ck_assert_ptr_nonnull (strstr (sent_body, "\"operationName\": \"Orders\""));
+    ck_assert_ptr_nonnull (strstr (sent_body, "\"variables\": { \"first\": 5 }"));
+    ck_file_text ("i.graphql.var", "{\n  \"Orders\": { \"first\": 5 }\n}\n");
     mc_service_unregister ("viewer");
     g_clear_pointer (&history_text, g_free);
 }
@@ -963,8 +1258,13 @@ main (void)
     tcase_add_test (tc_core, test_graphql_block_line);
     tcase_add_test (tc_core, test_graphql_tree);
     tcase_add_test (tc_core, test_graphql_layout);
+    tcase_add_test (tc_core, test_graphql_variables);
     tcase_add_test (tc_core, test_graphql_environment);
+    tcase_add_test (tc_core, test_graphql_variables_window);
+    tcase_add_test (tc_core, test_graphql_variables_filled);
+    tcase_add_test (tc_core, test_graphql_values);
     tcase_add_test (tc_core, test_graphql_windows);
+    tcase_add_test (tc_core, test_graphql_variables_tabs);
     tcase_add_test (tc_core, test_graphql_tree_typed);
     tcase_add_test (tc_core, test_graphql_history);
     tcase_add_test (tc_core, test_offers_left);
