@@ -593,45 +593,65 @@ of the Options menu opens the dialog of the editor options. Each option is
 written to the ini file, see
 [Settings in the ini file](#internal-file-editor-options).
 
-**Wrap mode**
+The options are on tabs. From any field, Ctrl-PgDn selects the next tab and Ctrl-PgUp the previous
+one.
+
+**Editing**
 
 |  |  |
 |--|--|
 | None | Lines are not wrapped |
 | Dynamic paragraphing | Formats the paragraph under the cursor while typing |
 | Type writer wrap | Breaks the line at the wrap length while typing |
-
-**Tabulation**
-
-|  |  |
-|--|--|
+| Word wrap line length | The column where the wrap modes break the line; 72 by default |
 | Fake half tabs | In the indent the cursor moves by half a tab stop. The file gets spaces and tab characters |
 | Backspace through tabs | Backspace deletes the whole indent to the left margin when no text stands between the cursor and the margin |
 | Fill tabs with spaces | Inserts spaces to the next tab stop instead of a tab character |
 | Tab spacing | The width of a tab character; 8 by default |
-
-**Keyboard**
-
-|  |  |
-|--|--|
-| Esc timeout, ms | How many milliseconds the editor waits for the rest of an escape sequence after Esc. 1000 by default. The setting *old_esc_mode_timeout* is in microseconds. At startup the variable **KEYBOARD_KEY_TIMEOUT_US** takes priority |
-
-**Other options**
-
-|  |  |
-|--|--|
 | Return does autoindent | Enter starts the line with the indent of the line above |
-| Confirm before saving | Asks before writing the file |
-| Save file position | Restores the cursor position when the file is opened |
+| Persistent selection | Keeps the selection when the cursor moves |
+| Deselect after copying | Drops the selection after it is copied to the clipboard file |
+| Cursor beyond end of line | Lets the cursor go past the end of the line |
+| Cursor after inserted block | Leaves the cursor at the end of an inserted block, not at its start |
+| Group undo | Undoes a series of changes of one kind at once |
+| From the whole file | Takes the words for completion from the whole file, not only before the cursor |
+| From all open files | Takes the words for completion from all the open files |
+
+**View**
+
+|  |  |
+|--|--|
 | Visible trailing spaces | Marks the spaces at the end of lines |
 | Visible tabs | Marks the tab characters |
 | Show control characters | Shows control characters as ^M instead of hiding them |
 | Syntax highlighting | Colors the text by the syntax rules of its type |
-| Cursor after inserted block | Leaves the cursor at the end of an inserted block, not at its start |
-| Persistent selection | Keeps the selection when the cursor moves |
-| Cursor beyond end of line | Lets the cursor go past the end of the line |
-| Group undo | Undoes a series of changes of one kind at once |
-| Word wrap line length | The column where the wrap modes break the line; 72 by default |
+| Line numbers | Shows the column of the line state: numbers, folds, hidden parts |
+| Right margin | Marks the column where the wrap modes break the line |
+| Full path of the file | Shows the full path in the status line, not the path from the root of the project |
+| Short status line | Leaves the offset and the character under the cursor out of the status line |
+| Sticky windows | Resizes windows next to each other together |
+
+**Clipboard**
+
+|  |  |
+|--|--|
+| Copy to the terminal, OSC 52 | Copies the text to the clipboard of the terminal too, by the OSC 52 sequence |
+| Share clipboard with mc | Uses the clipboard file of mcommander instead of its own |
+| File | The path of the shared clipboard file. When the switch is turned on, an empty field gets the path from mcommander, and it can be changed |
+
+**Program**
+
+|  |  |
+|--|--|
+| Confirm before saving | Asks before writing the file |
+| Save file position | Restores the cursor position when the file is opened |
+| Ask to open over | The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default |
+| Auto save setup | Saves the settings on exit. When it is turned off, the settings are saved for the last time |
+| History size | How many lines the history of each input line keeps; 60 by default. With 0 no history is kept |
+| Esc timeout, ms | How many milliseconds the editor waits for the rest of an escape sequence after Esc. 1000 by default. The setting *old_esc_mode_timeout* is in microseconds. At startup the variable **KEYBOARD_KEY_TIMEOUT_US** takes priority |
+| Click outside closes a dialog | Closes a dialog by a click of the mouse outside it |
+| Double click, ms | The longest time between two clicks that count as a double one; 250 by default |
+| Button repeat, ms | After how many milliseconds the action of a held mouse button repeats; 100 by default, 999 at most |
 
 ### Edit Save Mode <a id="edit-save-mode"></a>
 
@@ -1846,6 +1866,8 @@ current directory, it is used instead of the home or system-wide menu.
 *~/.config/bluerig/ini* a copy also goes to the clipboard of the terminal, by
 the OSC 52 sequence, locally and over ssh; tmux needs *set -g set-clipboard on*.
 A text longer than 75000 bytes is not sent.
+*clipboard_file* in the same section names another clipboard file, shared with
+mcommander or another program; when it is empty, the file is that of bluerig.
 
 *~/.local/share/bluerig/macros*
 : The recorded [macros](#macros).

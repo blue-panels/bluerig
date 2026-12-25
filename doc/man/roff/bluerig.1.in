@@ -1093,7 +1093,11 @@ written to the ini file, see
 Settings in the ini file\&.
 
 .PP
-\fBWrap mode\fP
+The options are on tabs. From any field, Ctrl\-PgDn selects the next tab and Ctrl\-PgUp the previous
+one.
+
+.PP
+\fBEditing\fP
 
 .TP
 \fBNone\fP
@@ -1107,8 +1111,9 @@ Formats the paragraph under the cursor while typing
 \fBType writer wrap\fP
 Breaks the line at the wrap length while typing
 
-.PP
-\fBTabulation\fP
+.TP
+\fBWord wrap line length\fP
+The column where the wrap modes break the line; 72 by default
 
 .TP
 \fBFake half tabs\fP
@@ -1126,27 +1131,40 @@ Inserts spaces to the next tab stop instead of a tab character
 \fBTab spacing\fP
 The width of a tab character; 8 by default
 
-.PP
-\fBKeyboard\fP
-
-.TP
-\fBEsc timeout, ms\fP
-How many milliseconds the editor waits for the rest of an escape sequence after Esc. 1000 by default. The setting \fIold_esc_mode_timeout\fP is in microseconds. At startup the variable \fBKEYBOARD_KEY_TIMEOUT_US\fP takes priority
-
-.PP
-\fBOther options\fP
-
 .TP
 \fBReturn does autoindent\fP
 Enter starts the line with the indent of the line above
 
 .TP
-\fBConfirm before saving\fP
-Asks before writing the file
+\fBPersistent selection\fP
+Keeps the selection when the cursor moves
 
 .TP
-\fBSave file position\fP
-Restores the cursor position when the file is opened
+\fBDeselect after copying\fP
+Drops the selection after it is copied to the clipboard file
+
+.TP
+\fBCursor beyond end of line\fP
+Lets the cursor go past the end of the line
+
+.TP
+\fBCursor after inserted block\fP
+Leaves the cursor at the end of an inserted block, not at its start
+
+.TP
+\fBGroup undo\fP
+Undoes a series of changes of one kind at once
+
+.TP
+\fBFrom the whole file\fP
+Takes the words for completion from the whole file, not only before the cursor
+
+.TP
+\fBFrom all open files\fP
+Takes the words for completion from all the open files
+
+.PP
+\fBView\fP
 
 .TP
 \fBVisible trailing spaces\fP
@@ -1165,24 +1183,78 @@ Shows control characters as ^M instead of hiding them
 Colors the text by the syntax rules of its type
 
 .TP
-\fBCursor after inserted block\fP
-Leaves the cursor at the end of an inserted block, not at its start
+\fBLine numbers\fP
+Shows the column of the line state: numbers, folds, hidden parts
 
 .TP
-\fBPersistent selection\fP
-Keeps the selection when the cursor moves
+\fBRight margin\fP
+Marks the column where the wrap modes break the line
 
 .TP
-\fBCursor beyond end of line\fP
-Lets the cursor go past the end of the line
+\fBFull path of the file\fP
+Shows the full path in the status line, not the path from the root of the project
 
 .TP
-\fBGroup undo\fP
-Undoes a series of changes of one kind at once
+\fBShort status line\fP
+Leaves the offset and the character under the cursor out of the status line
 
 .TP
-\fBWord wrap line length\fP
-The column where the wrap modes break the line; 72 by default
+\fBSticky windows\fP
+Resizes windows next to each other together
+
+.PP
+\fBClipboard\fP
+
+.TP
+\fBCopy to the terminal, OSC 52\fP
+Copies the text to the clipboard of the terminal too, by the OSC 52 sequence
+
+.TP
+\fBShare clipboard with mc\fP
+Uses the clipboard file of mcommander instead of its own
+
+.TP
+\fBFile\fP
+The path of the shared clipboard file. When the switch is turned on, an empty field gets the path from mcommander, and it can be changed
+
+.PP
+\fBProgram\fP
+
+.TP
+\fBConfirm before saving\fP
+Asks before writing the file
+
+.TP
+\fBSave file position\fP
+Restores the cursor position when the file is opened
+
+.TP
+\fBAsk to open over\fP
+The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default
+
+.TP
+\fBAuto save setup\fP
+Saves the settings on exit. When it is turned off, the settings are saved for the last time
+
+.TP
+\fBHistory size\fP
+How many lines the history of each input line keeps; 60 by default. With 0 no history is kept
+
+.TP
+\fBEsc timeout, ms\fP
+How many milliseconds the editor waits for the rest of an escape sequence after Esc. 1000 by default. The setting \fIold_esc_mode_timeout\fP is in microseconds. At startup the variable \fBKEYBOARD_KEY_TIMEOUT_US\fP takes priority
+
+.TP
+\fBClick outside closes a dialog\fP
+Closes a dialog by a click of the mouse outside it
+
+.TP
+\fBDouble click, ms\fP
+The longest time between two clicks that count as a double one; 250 by default
+
+.TP
+\fBButton repeat, ms\fP
+After how many milliseconds the action of a held mouse button repeats; 100 by default, 999 at most
 
 .SS Edit Save Mode
 .PP
@@ -2795,6 +2867,8 @@ The clipboard file of the editor. With \fIclipboard_osc52=true\fP in \fI[Misc]\f
 \fI~/.config/bluerig/ini\fP a copy also goes to the clipboard of the terminal, by
 the OSC 52 sequence, locally and over ssh; tmux needs \fIset \-g set\-clipboard on\fP\&.
 A text longer than 75000 bytes is not sent.
+\fIclipboard_file\fP in the same section names another clipboard file, shared with
+mcommander or another program; when it is empty, the file is that of bluerig.
 
 .TP
 \fI~/.local/share/bluerig/macros\fP

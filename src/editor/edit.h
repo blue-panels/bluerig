@@ -65,7 +65,9 @@ typedef struct
     gboolean show_control_chars;
     gboolean simple_statusbar;  // statusbar draw style
     gboolean check_nl_at_eof;
-    gboolean sticky_windows;  // windows next to each other resize together
+    gboolean sticky_windows;             // windows next to each other resize together
+    gboolean complete_from_entire_file;  // the words for completion: not only before the cursor
+    gboolean complete_from_all_files;    // and from all the files open
 } edit_options_t;
 
 typedef struct

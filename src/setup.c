@@ -156,6 +156,8 @@ static const struct
     { "editor_group_undo", &edit_options.group_undo },
     { "editor_state_full_filename", &edit_options.state_full_filename },
     { "editor_sticky_windows", &edit_options.sticky_windows },
+    { "editor_wordcompletion_collect_entire_file", &edit_options.complete_from_entire_file },
+    { "editor_wordcompletion_collect_all_files", &edit_options.complete_from_all_files },
     { "shadows", &mc_global.tty.shadows },
     {
         NULL,

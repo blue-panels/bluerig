@@ -183,7 +183,7 @@ static struct
 {
     const char *text;
     const char *keys;
-} answers[8];
+} answers[16];
 static int answers_given = 0, answers_count = 0;
 static int answer_pipe[2] = { -1, -1 };
 
@@ -390,7 +390,7 @@ editor_setup (const char *name)
     ck_assert (g_mkdir (top, 0700) == 0);
 
     // what the settings of the program give the editor
-    edit_options.filesize_threshold = (char *) "64M";
+    edit_options.filesize_threshold = g_strdup ("64M");
     // the colors of the text are not what is checked: no file of the rules of the syntax
     edit_options.syntax_highlighting = FALSE;
     // the text in UTF-8, as on the terminal of the test
@@ -452,6 +452,7 @@ editor_teardown (void)
         widget_destroy (WIDGET (dlg));
         dlg = NULL;
     }
+    g_clear_pointer (&edit_options.filesize_threshold, g_free);
     screen_close ();
     (void) events_deinit (NULL);
     mc_config_deinit (mc_global.main_config);

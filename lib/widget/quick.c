@@ -502,6 +502,11 @@ quick_dialog_skip (quick_dialog_t *quick_dlg, int nskip)
     }
 
     quick_dlg->rect.cols = MAX (quick_dlg->rect.cols, len);
+    /* If the dialog exceeds the screen width by one character, remove one padding space from
+       each column. */
+    if (have_groupbox && width2 != 0 && quick_dlg->rect.cols == width2 * 2 + 7
+        && quick_dlg->rect.cols == COLS + 1 && width1 + 6 <= COLS)
+        quick_dlg->rect.cols -= 2;
     width1 = quick_dlg->rect.cols - 6;
     width2 = (quick_dlg->rect.cols - 7) / 2;
 

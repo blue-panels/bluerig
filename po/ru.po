@@ -2839,7 +2839,7 @@ msgstr "Отображать таб&уляции"
 
 #: src/editor/editoptions.c:209
 msgid "S&how control characters"
-msgstr "П&оказывать управляющие символы"
+msgstr "П&оказ управляющих символов"
 
 #: src/editor/editoptions.c:211
 msgid "Synta&x highlighting"
@@ -2847,7 +2847,7 @@ msgstr "Подс&ветка синтаксиса"
 
 #: src/editor/editoptions.c:213
 msgid "C&ursor after inserted block"
-msgstr "Курсор &после вставленного блока"
+msgstr "Курсор &после вставки"
 
 #: src/editor/editoptions.c:215
 msgid "Pers&istent selection"
@@ -2868,6 +2868,143 @@ msgstr "Позиция переноса строк:"
 #: src/editor/editoptions.c:233
 msgid "Editor options"
 msgstr "Настройки редактора"
+
+#: src/editor/editoptions.c
+msgid "Editing"
+msgstr "Редактор"
+
+#: src/editor/editoptions.c
+msgid "View"
+msgstr "Вид"
+
+#: src/editor/editoptions.c
+msgid "Clipboard"
+msgstr "Клипборд"
+
+#: src/editor/editoptions.c
+msgid "Program"
+msgstr "Программа"
+
+#: src/editor/editoptions.c
+msgid "Cursor and selection"
+msgstr "Курсор и выделение"
+
+#: src/editor/editoptions.c
+msgid "Dese&lect after copying"
+msgstr "Сн&имать блок при копировании"
+
+#: src/editor/editoptions.c
+msgid "Words for completion"
+msgstr "Слова для дополнения"
+
+#: src/editor/editoptions.c
+msgid "From the w&hole file"
+msgstr "Из вс&его файла"
+
+#: src/editor/editoptions.c
+msgid "From &all open files"
+msgstr "Из всех откр&ытых файлов"
+
+#: src/editor/editoptions.c
+msgid "Text"
+msgstr "Текст"
+
+#: src/editor/editoptions.c
+msgid "Windows"
+msgstr "Окна"
+
+#: src/editor/editoptions.c
+msgid "Line &numbers"
+msgstr "&Номера строк"
+
+#: src/editor/editoptions.c
+msgid "Right &margin"
+msgstr "Правая &граница"
+
+#: src/editor/editoptions.c
+msgid "Full &path of the file"
+msgstr "Полный &путь к файлу"
+
+#: src/editor/editoptions.c
+msgid "Sho&rt status line"
+msgstr "&Короткая строка состояния"
+
+#: src/editor/editoptions.c
+msgid "&Sticky windows"
+msgstr "&Липкие окна"
+
+#: src/editor/editoptions.c
+msgid "Copy to the termina&l, OSC 52"
+msgstr "Копировать в &терминал, OSC 52"
+
+#: src/editor/editoptions.c
+msgid "Shar&e clipboard with mc"
+msgstr "Об&щий клипборд с mc"
+
+#: src/editor/editoptions.c
+msgid ""
+"mcommander does not tell where its clipboard is:\n"
+"enter the path of the file"
+msgstr ""
+"mcommander не сообщает, где его клипборд:\n"
+"впишите путь к файлу"
+
+#: src/editor/editoptions.c
+#, c-format
+msgid ""
+"Not a file in a directory that exists:\n"
+"%s"
+msgstr ""
+"Это не файл в существующем каталоге:\n"
+"%s"
+
+#: src/editor/editoptions.c
+msgid "File:"
+msgstr "Файл:"
+
+#: src/editor/editoptions.c
+msgid "Files"
+msgstr "Файлы"
+
+#: src/editor/editoptions.c
+msgid "Ask to open over:"
+msgstr "Спрашивать, если больше:"
+
+#: src/editor/editoptions.c
+msgid "Settings and history"
+msgstr "Настройки и история"
+
+#: src/editor/editoptions.c
+msgid "&Auto save setup"
+msgstr "&Автосохранение настроек"
+
+#: src/editor/editoptions.c
+msgid "History size:"
+msgstr "Размер истории:"
+
+#: src/editor/editoptions.c
+msgid "Keyboard"
+msgstr "Клавиатура"
+
+#: src/editor/editoptions.c
+msgid "Esc timeout, ms:"
+msgstr "Ожидание Esc, мс:"
+
+#: src/editor/editoptions.c
+msgid "Mouse"
+msgstr "Мышь"
+
+#: src/editor/editoptions.c
+msgid "Clic&k outside closes a dialog"
+msgstr "&Щелчок мимо закрывает диалог"
+
+#: src/editor/editoptions.c
+msgid "Double click, ms:"
+msgstr "Двойной щелчок, мс:"
+
+#: src/editor/editoptions.c
+msgid "Button repeat, ms:"
+msgstr "Повтор кнопки, мс:"
 
 #: src/editor/editsearch.c:148 src/editor/editsearch.c:770
 msgid "Enter search string:"
@@ -4402,9 +4539,6 @@ msgstr "Языковые серверы"
 
 #~ msgid "&Markdown"
 #~ msgstr "&Markdown"
-
-#~ msgid "File:"
-#~ msgstr "Файл:"
 
 #~ msgid "Rows a statement:"
 #~ msgstr "Строк в операторе:"
