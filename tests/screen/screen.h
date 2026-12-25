@@ -103,6 +103,8 @@ screen_open (int rows, int cols)
     screen_reader = g_thread_new ("screen", screen_read_away, NULL);
 
     g_setenv ("TERM", "xterm", TRUE);
+    // the number of colors is that of TERM, not of the terminal the test is run in
+    g_unsetenv ("COLORTERM");
     g_snprintf (number, sizeof (number), "%d", rows);
     g_setenv ("LINES", number, TRUE);
     g_snprintf (number, sizeof (number), "%d", cols);
