@@ -866,7 +866,7 @@ edit_save_block_to_clip_file (WEdit *edit, off_t start, off_t finish)
     gboolean ret;
     gchar *tmp;
 
-    tmp = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    tmp = clipboard_file_path ();
     ret = edit_save_clip_block (edit, tmp, start, finish);
     g_free (tmp);
 
@@ -1835,8 +1835,9 @@ edit_save_block_sum (WEdit *edit, const char *filename, off_t start, off_t finis
     int file;
     off_t len = 1;
 
-    file = open (filename, O_CREAT | O_WRONLY | O_TRUNC,
-                 S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH | O_BINARY);
+    // a checksum is given for a clipboard file only, which must be created with mode 0600
+    file = open (filename, O_CREAT | O_WRONLY | O_TRUNC | O_BINARY,
+                 S_IRUSR | S_IWUSR | (sum == NULL ? S_IRGRP | S_IROTH : 0));
     if (file == -1)
         return FALSE;
 
@@ -2024,7 +2025,7 @@ edit_paste_clip_file (WEdit *edit)
     char *tmp;
     gboolean ret;
 
-    tmp = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    tmp = clipboard_file_path ();
     ret = (edit_insert_file (edit, tmp) >= 0);
     g_free (tmp);
 
@@ -2095,7 +2096,7 @@ edit_save_block_cmd (WEdit *edit)
     if (!eval_marks (edit, &start_mark, &end_mark))
         return TRUE;
 
-    tmp = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    tmp = clipboard_file_path ();
     exp = input_expand_dialog (_ ("Save block"), _ ("Enter file name:"), MC_HISTORY_EDIT_SAVE_BLOCK,
                                tmp, INPUT_COMPLETE_FILENAMES);
     g_free (tmp);
@@ -2126,7 +2127,7 @@ edit_insert_file_cmd (WEdit *edit)
     char *exp;
     gboolean ret = FALSE;
 
-    tmp = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    tmp = clipboard_file_path ();
     exp = input_expand_dialog (_ ("Insert file"), _ ("Enter file name:"),
                                MC_HISTORY_EDIT_INSERT_FILE, tmp, INPUT_COMPLETE_FILENAMES);
     g_free (tmp);

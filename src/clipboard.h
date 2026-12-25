@@ -23,8 +23,15 @@
 extern char *clipboard_store_path;
 extern char *clipboard_paste_path;
 extern gboolean clipboard_osc52;
+/* Shared clipboard path. An empty string selects the default clipboard. */
+extern char *clipboard_shared_file;
 
 /*** declarations of public functions ************************************************************/
+
+gboolean clipboard_file_is_usable (const char *path);
+char *clipboard_file_path (void);
+char *clipboard_file_of_datadirs (const char *text);
+char *clipboard_file_of_mcommander (void);
 
 char *clipboard_osc52_sequence (const char *text, size_t len);
 char *clipboard_osc52_from_file (const char *clip_path);

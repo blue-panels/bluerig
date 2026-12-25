@@ -2595,7 +2595,7 @@ edit_paste_text (WEdit *e, const GString *text)
     e->charpoint = 0;
     edit_push_key_press (e);
 
-    clip_path = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    clip_path = clipboard_file_path ();
     column = clipboard_paste_is_column (clip_path, text->str, text->len);
     g_free (clip_path);
 
