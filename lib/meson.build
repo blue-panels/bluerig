@@ -127,6 +127,7 @@ libmctree = static_library('mctree',
 # program too, or a module calling them would not load
 libmcwidgets = static_library('mcwidgets',
   'widget/tabset.c',
+  'widget/pages.c',
   dependencies: libmc_deps,
 )
 

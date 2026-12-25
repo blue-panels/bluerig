@@ -2,7 +2,7 @@ foreach name : ['complete_engine', 'hotkey_equal', 'group_init_destroy', 'group_
                 'scrollbar', 'table_datasource', 'textarea', 'widget_find_by_id',
                 'widget_make_global_local', 'paste', 'table_quick_search', 'filechooser',
                 'buttonbar_modifiers', 'input_edit', 'try_complete', 'tabset',
-                'nested_group', 'nested_navigation']
+                'nested_group', 'nested_navigation', 'pages']
   test(name,
     executable(name, name + '.c',
       c_args: test_c_args,
