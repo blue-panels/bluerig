@@ -29,6 +29,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>  // umask
 
 #include <glib/gstdio.h>
 
@@ -1417,6 +1418,10 @@ setup (void)
         .tty_info = test_tty_info,
         .screen_run = test_screen_run,
     };
+
+    // the runtime refuses what the group may write, and so would be all that is made here with the
+    // umask 0002 of some systems
+    (void) umask (022);
 
     error = NULL;
     g_unsetenv ("BLUERIG_NO_LUA");
