@@ -530,7 +530,6 @@ create_options_menu (void)
     GList *entries = NULL;
 
     entries = g_list_prepend (entries, menu_entry_new (_ ("&General..."), CK_Options));
-    entries = g_list_prepend (entries, menu_entry_new (_ ("Save &mode..."), CK_OptionsSaveMode));
     entries =
         g_list_prepend (entries, menu_entry_new (_ ("Syntax &highlighting..."), CK_SyntaxChoose));
     entries = g_list_prepend (entries, menu_entry_new (_ ("&Appearance..."), CK_OptionsAppearance));

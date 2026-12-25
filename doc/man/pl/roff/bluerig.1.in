@@ -1027,10 +1027,6 @@ nie ma w menu.
 Ustawia wcięcia, zawijanie wierszy i inne opcje edytora
 
 .TP
-\fBTryb zapisu...\fP
-Wybiera sposób zapisywania plików
-
-.TP
 \fBWyróżnianie elementów składni...\fP
 Wybiera reguły podświetlania ręcznie albo według nazwy pliku i pierwszego wiersza
 

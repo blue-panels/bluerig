@@ -566,7 +566,6 @@ is not in the menu.
 |  |  |
 |--|--|
 | General... | [Sets the indents, line wrap and other editor options](#editor-options) |
-| Save mode... | [Chooses how files are written](#edit-save-mode) |
 | Syntax highlighting... | Chooses the highlighting rules by hand, or by the file name and the first line |
 | Appearance... | [Sets the skin and the shadows](#appearance) |
 | Learn keys... | [Maps keys to terminal sequences](#learn-keys) |
@@ -631,6 +630,18 @@ one.
 | Short status line | Leaves the offset and the character under the cursor out of the status line |
 | Sticky windows | Resizes windows next to each other together |
 
+**Files**
+
+|  |  |
+|--|--|
+| Quick save | Writes the data straight into the original file. If writing fails, the file may be left incomplete |
+| Safe save | Writes the data to a temporary file and replaces the original with it only when writing is complete |
+| Do backups with following extension | Safe save, and the previous file is kept next to it with the extension of the input line, "~" by default. The next save replaces the backup as well |
+| Confirm before saving | Asks before writing the file |
+| Check POSIX new line | Asks before the file is written when it has no newline at the end |
+| Save file position | Restores the cursor position when the file is opened |
+| Ask to open over | The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default |
+
 **Clipboard**
 
 |  |  |
@@ -639,40 +650,16 @@ one.
 | Share clipboard with mc | Uses the clipboard file of mcommander instead of its own |
 | File | The path of the shared clipboard file. When the switch is turned on, an empty field gets the path from mcommander, and it can be changed |
 
-**Program**
+**Behavior**
 
 |  |  |
 |--|--|
-| Confirm before saving | Asks before writing the file |
-| Save file position | Restores the cursor position when the file is opened |
-| Ask to open over | The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default |
 | Auto save setup | Saves the settings on exit. When it is turned off, the settings are saved for the last time |
 | History size | How many lines the history of each input line keeps; 60 by default. With 0 no history is kept |
 | Esc timeout, ms | How many milliseconds the editor waits for the rest of an escape sequence after Esc. 1000 by default. The setting *old_esc_mode_timeout* is in microseconds. At startup the variable **KEYBOARD_KEY_TIMEOUT_US** takes priority |
 | Click outside closes a dialog | Closes a dialog by a click of the mouse outside it |
 | Double click, ms | The longest time between two clicks that count as a double one; 250 by default |
 | Button repeat, ms | After how many milliseconds the action of a held mouse button repeats; 100 by default, 999 at most |
-
-### Edit Save Mode <a id="edit-save-mode"></a>
-
-How a file is written, the same three modes the
-*editor_option_save_mode*
-setting takes:
-
-**Quick save**
-: Write the data straight into the original file. If writing fails, the file
-may be left incomplete.
-
-**Safe save**
-: Write the data to a temporary file, and replace the original with it only
-when writing is complete.
-
-**Do backups with following extension**
-: Safe save, and the original is kept under its name with the extension of the
-input line added, "~" by default. A second save replaces the backup as well.
-
-**Check POSIX new line**
-: Ask about the missing newline at the end of the file before it is written.
 
 ### Appearance <a id="appearance"></a>
 
@@ -1698,7 +1685,7 @@ the default comes last.
 | editor_return_does_auto_indent | Enter indents like the nearest line with text above; 1 |
 | editor_backspace_through_tabs | Backspace deletes all the blank space to the left margin when no text stands between the cursor and the margin; 0 |
 | editor_fake_half_tabs | A tab between the left margin and the text moves 4 columns, and the file gets spaces and 8-column tabs; 1 |
-| editor_option_save_mode | How the file is written, see [Edit Save Mode](#edit-save-mode): 0 - straight into the file, and a failure while writing leaves it cut short; 1 - through a temporary file; 2 - with a backup copy; 0 |
+| editor_option_save_mode | How the file is written, see [Editor options](#editor-options): 0 - straight into the file, and a failure while writing leaves it cut short; 1 - through a temporary file; 2 - with a backup copy; 0 |
 | editor_word_wrap_line_length | The line length for wrapping; 72 |
 | editor_backup_extension | The suffix of a backup file name; ~ |
 | editor_line_state | Shows the line state column: numbers, folds, hidden runs; 0. Alt-n switches it |

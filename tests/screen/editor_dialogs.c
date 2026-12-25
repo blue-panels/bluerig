@@ -228,7 +228,7 @@ START_TEST (test_options_clipboard)
 
     ck_assert (g_mkdir (bin, 0700) == 0);
     g_setenv ("PATH", bin, TRUE);
-    answer ("Editor options", T_PGDN T_PGDN "\033e");
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN "\033e");
     answer ("enter the path", T_ENTER);
     // the focus is in the input line
     answer ("[x] Share clipboard with mc", "~/none/clip" T_ENTER);
@@ -240,12 +240,12 @@ START_TEST (test_options_clipboard)
     ck_assert (g_path_is_absolute (clipboard_shared_file));
 
     // append to the existing path while clipboard sharing is enabled
-    answer ("Editor options", T_PGDN T_PGDN T_TAB T_TAB T_END "2" T_ENTER);
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN T_TAB T_TAB T_END "2" T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert (g_str_has_suffix (clipboard_shared_file, "/bin/clip2"));
 
-    answer ("Editor options", T_PGDN T_PGDN "\033e" T_ENTER);
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN "\033e" T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert_str_eq (clipboard_shared_file, "");
@@ -257,19 +257,19 @@ START_TEST (test_options_clipboard)
     ck_assert (g_chmod (program, 0700) == 0);
     with = g_strconcat (bin, ":", path, (char *) NULL);
     g_setenv ("PATH", with, TRUE);
-    answer ("Editor options", T_PGDN T_PGDN "\033e");
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN "\033e");
     answer ("mc/mcedit/mcedit.clip", T_ESC);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert_str_eq (clipboard_shared_file, "");
 
-    answer ("Editor options", T_PGDN T_PGDN "\033e");
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN "\033e");
     answer ("mc/mcedit/mcedit.clip", T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert (g_str_has_suffix (clipboard_shared_file, "/mc/mcedit/mcedit.clip"));
 
-    answer ("Editor options", T_PGDN T_PGDN "\033e" T_ENTER);
+    answer ("Editor options", T_PGDN T_PGDN T_PGDN "\033e" T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert_str_eq (clipboard_shared_file, "");
@@ -287,15 +287,15 @@ END_TEST
 
 /* check numeric options, rejection of invalid values and immediate saving when auto-save is
    disabled */
-START_TEST (test_options_program)
+START_TEST (test_options_behavior)
 {
     char *profile = mc_config_get_full_path (MC_CONFIG_FILE);
     char *saved = NULL;
 
     auto_save_setup = TRUE;
-    // Tab from the first switch: the position, the size, the auto save, the history
     answer ("Editor options",
-            T_PGDN T_PGDN T_PGDN "\033a\033p" T_TAB "\0258M" T_TAB T_TAB "\0255" T_ENTER);
+            T_PGDN T_PGDN "\033m" T_TAB T_TAB T_TAB "\0258M" T_PGDN T_PGDN "\033a" T_TAB
+                          "\0255" T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert_str_eq (edit_options.filesize_threshold, "8M");
@@ -305,7 +305,7 @@ START_TEST (test_options_program)
     ck_assert_ptr_nonnull (strstr (saved, "auto_save_setup=false"));
 
     answer ("Editor options",
-            T_PGDN T_PGDN T_PGDN "\033p" T_TAB "\025many" T_TAB T_TAB "\025x" T_ENTER);
+            T_PGDN T_PGDN "\033m" T_TAB T_TAB T_TAB "\025many" T_PGDN T_PGDN T_TAB "\025x" T_ENTER);
     cmd (CK_Options);
     ck_assert (answered ());
     ck_assert_str_eq (edit_options.filesize_threshold, "8M");
@@ -467,7 +467,7 @@ main (void)
     tcase_add_test (tc_core, test_repeat);
     tcase_add_test (tc_core, test_options);
     tcase_add_test (tc_core, test_options_clipboard);
-    tcase_add_test (tc_core, test_options_program);
+    tcase_add_test (tc_core, test_options_behavior);
     tcase_add_test (tc_core, test_syntax);
     tcase_add_test (tc_core, test_search_replace);
     tcase_add_test (tc_core, test_replace);

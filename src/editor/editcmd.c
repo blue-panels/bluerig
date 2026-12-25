@@ -100,8 +100,6 @@ MC_TESTABLE void edit_insert_column_of_text (WEdit *edit, GString *data, long wi
 
 /*** file scope variables ************************************************************************/
 
-static unsigned long edit_save_mode_radio_id, edit_save_mode_input_id;
-
 /* --------------------------------------------------------------------------------------------- */
 /*** file scope functions ************************************************************************/
 /* --------------------------------------------------------------------------------------------- */
@@ -129,29 +127,6 @@ edit_publish_runtime_save (WEdit *edit, const char *previous_path, gboolean save
 
     (void) mc_runtime_event_publish (snapshot, NULL);
     mc_runtime_event_snapshot_free (snapshot);
-}
-
-/* --------------------------------------------------------------------------------------------- */
-
-static cb_ret_t
-edit_save_mode_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
-{
-    switch (msg)
-    {
-    case MSG_CHANGED_FOCUS:
-        if (sender != NULL && sender->id == edit_save_mode_radio_id)
-        {
-            Widget *ww;
-
-            ww = widget_find_by_id (w, edit_save_mode_input_id);
-            widget_disable (ww, RADIO (sender)->sel != 2);
-            return MSG_HANDLED;
-        }
-        return MSG_NOT_HANDLED;
-
-    default:
-        return dlg_default_callback (w, sender, msg, parm, data);
-    }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1109,52 +1084,6 @@ edit_show_numbers_cmd (WDialog *h)
     edit_options.line_state = !edit_options.line_state;
     edit_options.line_state_width = edit_options.line_state ? LINE_STATE_WIDTH : 0;
     widget_draw (WIDGET (h));
-}
-
-/* --------------------------------------------------------------------------------------------- */
-
-void
-edit_save_mode_cmd (void)
-{
-    char *str_result = NULL;
-
-    const char *str[] = {
-        _ ("&Quick save"),
-        _ ("&Safe save"),
-        _ ("&Do backups with following extension:"),
-    };
-
-    g_assert (edit_options.backup_ext != NULL);
-
-    {
-        quick_widget_t quick_widgets[] = {
-            QUICK_RADIO (3, str, &edit_options.save_mode, &edit_save_mode_radio_id),
-            QUICK_INPUT (edit_options.backup_ext, "edit-backup-ext", &str_result,
-                         &edit_save_mode_input_id, FALSE, FALSE, INPUT_COMPLETE_NONE),
-            QUICK_SEPARATOR (TRUE),
-            QUICK_CHECKBOX (_ ("Check &POSIX new line"), &edit_options.check_nl_at_eof, NULL),
-            QUICK_BUTTONS_OK_CANCEL,
-            QUICK_END,
-        };
-
-        WRect r = { -1, -1, 0, 38 };
-
-        quick_dialog_t qdlg = {
-            .rect = r,
-            .title = _ ("Edit Save Mode"),
-            .help = "[Edit Save Mode]",
-            .help_file = MCEDIT_HELP_FILE,
-            .widgets = quick_widgets,
-            .callback = edit_save_mode_callback,
-            .mouse_callback = NULL,
-        };
-
-        if (quick_dialog (&qdlg) != B_CANCEL)
-        {
-            g_free (edit_options.backup_ext);
-            edit_options.backup_ext = str_result;
-        }
-    }
 }
 
 /* --------------------------------------------------------------------------------------------- */

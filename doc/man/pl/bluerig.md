@@ -564,7 +564,6 @@ nie ma w menu.
 |  |  |
 |--|--|
 | Ogólne... | [Ustawia wcięcia, zawijanie wierszy i inne opcje edytora](#editor-options) |
-| Tryb zapisu... | [Wybiera sposób zapisywania plików](#edit-save-mode) |
 | Wyróżnianie elementów składni... | Wybiera reguły podświetlania ręcznie albo według nazwy pliku i pierwszego wiersza |
 | Wygląd... | [Ustawia skórkę i cienie](#appearance) |
 | Określ klawisze... | [Przypisuje klawisze do sekwencji terminala](#learn-keys) |

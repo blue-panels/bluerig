@@ -2437,7 +2437,7 @@ edit_dialog_command_execute (WDialog *h, long command)
         group_select_prev_widget (g);
         break;
     case CK_Options:
-        edit_options_dialog ();
+        edit_options_dialog (EDIT_OPTIONS_EDITING);
         break;
     case CK_EditPluginsInfo:
         edit_plugins_info (h);
@@ -2448,7 +2448,7 @@ edit_dialog_command_execute (WDialog *h, long command)
         break;
 #endif
     case CK_OptionsSaveMode:
-        edit_save_mode_cmd ();
+        edit_options_dialog (EDIT_OPTIONS_FILES);
         break;
     case CK_SaveSetup:
         save_setup_cmd ();
