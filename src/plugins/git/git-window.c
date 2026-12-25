@@ -3329,7 +3329,8 @@ git_pane_new (git_window_t *win, int role, const WRect *r)
 
         pane->tabs = tabset_new (0, 2, MAX (1, r->cols - 4), labels);
         // drawn and clicked through the list: the keys stay with it
-        widget_set_options (WIDGET (pane->tabs), WOP_SELECTABLE | WOP_WANT_HOTKEY, FALSE);
+        widget_set_options (WIDGET (pane->tabs), WOP_SELECTABLE | WOP_WANT_HOTKEY | WOP_WANT_CURSOR,
+                            FALSE);
         tabset_set_transparent (pane->tabs, TRUE);
         tabset_set_gap (pane->tabs, 1);
         WIDGET (pane->tabs)->get_colors = git_tabs_colors;

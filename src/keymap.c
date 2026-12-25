@@ -50,6 +50,7 @@ GArray *menu_keymap = NULL;
 GArray *input_keymap = NULL;
 GArray *listbox_keymap = NULL;
 GArray *radio_keymap = NULL;
+GArray *tabset_keymap = NULL;
 GArray *help_keymap = NULL;
 GArray *editor_keymap = NULL;
 GArray *editor_x_keymap = NULL;
@@ -200,6 +201,20 @@ static const global_keymap_ini_t default_radio_keymap[] = {
     { "Top", "home; alt-lt; a1" },
     { "Bottom", "end; alt-gt; c1" },
     { "Select", "space" },
+    {
+        NULL,
+        NULL,
+    },
+};
+
+/* tabset */
+static const global_keymap_ini_t default_tabset_keymap[] = {
+    { "Left", "left" },
+    { "Right", "right" },
+    { "Up", "up" },
+    { "Down", "down" },
+    { "Top", "home; alt-lt; a1" },
+    { "Bottom", "end; alt-gt; c1" },
     {
         NULL,
         NULL,
@@ -447,6 +462,7 @@ static const struct
     { KEYMAP_SECTION_INPUT, default_input_keymap },
     { KEYMAP_SECTION_LISTBOX, default_listbox_keymap },
     { KEYMAP_SECTION_RADIO, default_radio_keymap },
+    { KEYMAP_SECTION_TABSET, default_tabset_keymap },
     { KEYMAP_SECTION_HELP, default_help_keymap },
     { KEYMAP_SECTION_EDITOR, default_editor_keymap },
     { KEYMAP_SECTION_EDITOR_EXT, default_editor_x_keymap },
@@ -962,6 +978,7 @@ keymap_load (gboolean load_from_file)
         LOAD_KEYMAP (INPUT, input);
         LOAD_KEYMAP (LISTBOX, listbox);
         LOAD_KEYMAP (RADIO, radio);
+        LOAD_KEYMAP (TABSET, tabset);
         LOAD_KEYMAP (HELP, help);
         LOAD_KEYMAP (EDITOR, editor);
         LOAD_KEYMAP (EDITOR_EXT, editor_x);
@@ -989,6 +1006,7 @@ keymap_load (gboolean load_from_file)
     SET_MAP (input);
     SET_MAP (listbox);
     SET_MAP (radio);
+    SET_MAP (tabset);
     SET_MAP (help);
     SET_MAP (editor);
     SET_MAP (editor_x);
@@ -1012,6 +1030,7 @@ keymap_free (void)
     FREE_KEYMAP (input);
     FREE_KEYMAP (listbox);
     FREE_KEYMAP (radio);
+    FREE_KEYMAP (tabset);
     FREE_KEYMAP (help);
     FREE_KEYMAP (editor);
     FREE_KEYMAP (editor_x);
@@ -1073,6 +1092,7 @@ keymap_save_old_maps (void)
     SAVE_MAP (listbox);
     SAVE_MAP (menu);
     SAVE_MAP (radio);
+    SAVE_MAP (tabset);
     SAVE_MAP (help);
     SAVE_MAP (editor);
     SAVE_MAP (editor_x);

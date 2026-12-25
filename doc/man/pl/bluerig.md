@@ -380,6 +380,7 @@ Sekcje pliku klawiszy:
 | [input] | Wiersze wprowadzania |
 | [listbox] | Listy |
 | [radio] | Przyciski opcji |
+| [tabset] | Karty okna dialogowego |
 | [help] | Okno pomocy |
 | [mcterm] | Terminal |
 

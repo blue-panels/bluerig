@@ -118,6 +118,9 @@ tabset_click (WTabset *t, int x)
     event.buttons = GPM_B_LEFT;
     event.count = GPM_SINGLE;
     WIDGET (t)->mouse_callback (WIDGET (t), MSG_MOUSE_DOWN, &event);
+    // the press gives the focus, the click chooses
+    event.msg = MSG_MOUSE_CLICK;
+    WIDGET (t)->mouse_callback (WIDGET (t), MSG_MOUSE_CLICK, &event);
 }
 
 /* Tabs: side by side, the current one in the color of a selection, arrows when they do not fit */

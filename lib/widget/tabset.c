@@ -33,11 +33,12 @@
 
 #include "lib/global.h"
 #include "lib/tty/tty.h"
-#include "lib/tty/key.h"  // KEY_*
 #include "lib/strutil.h"
 #include "lib/widget.h"
 
 /*** global variables ****************************************************************************/
+
+const global_keymap_t *tabset_map = NULL;
 
 /*** file scope macro definitions ****************************************************************/
 
@@ -105,12 +106,7 @@ tabset_tab_width (const tabset_tab_t *tab)
 static gboolean
 tabset_overflow (const WTabset *t)
 {
-    int width = 0;
-    guint i;
-
-    for (i = 0; i < t->tabs->len; i++)
-        width += tabset_tab_width (tabset_tab (t, (int) i)) + (i > 0 ? t->gap : 0);
-    return width > WIDGET (t)->rect.cols;
+    return tabset_get_row_width (t) > CONST_WIDGET (t)->rect.cols;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -144,7 +140,7 @@ tabset_tab_x (const WTabset *t, int index)
 {
     int left, width, x, i;
 
-    if (index < t->first)
+    if (index < t->first || index >= (int) t->tabs->len)
         return -1;
     tabset_area (t, &left, &width);
     x = left;
@@ -380,6 +376,44 @@ tabset_draw (WTabset *t)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/**
+ * Run a command of the tabset keymap. Leave navigation perpendicular to the tab row or column to
+ * the owner.
+ */
+static cb_ret_t
+tabset_execute_cmd (WTabset *t, long command)
+{
+    switch (command)
+    {
+    case CK_Left:
+    case CK_Up:
+        if (t->vertical != (command == CK_Up))
+            return MSG_NOT_HANDLED;
+        tabset_choose (t, t->current - 1);
+        return MSG_HANDLED;
+
+    case CK_Right:
+    case CK_Down:
+        if (t->vertical != (command == CK_Down))
+            return MSG_NOT_HANDLED;
+        tabset_choose (t, t->current + 1);
+        return MSG_HANDLED;
+
+    case CK_Top:
+        tabset_choose (t, 0);
+        return MSG_HANDLED;
+
+    case CK_Bottom:
+        tabset_choose (t, (int) t->tabs->len - 1);
+        return MSG_HANDLED;
+
+    default:
+        return MSG_NOT_HANDLED;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static cb_ret_t
 tabset_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
 {
@@ -403,28 +437,14 @@ tabset_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *da
         return MSG_NOT_HANDLED;
 
     case MSG_KEY:
-        // the keys of the direction of the tabs; the others are the owner's
-        if (parm == (t->vertical ? KEY_UP : KEY_LEFT))
-        {
-            tabset_choose (t, t->current - 1);
-            return MSG_HANDLED;
-        }
-        if (parm == (t->vertical ? KEY_DOWN : KEY_RIGHT))
-        {
-            tabset_choose (t, t->current + 1);
-            return MSG_HANDLED;
-        }
-        switch (parm)
-        {
-        case KEY_HOME:
-            tabset_choose (t, 0);
-            return MSG_HANDLED;
-        case KEY_END:
-            tabset_choose (t, (int) t->tabs->len - 1);
-            return MSG_HANDLED;
-        default:
-            return MSG_NOT_HANDLED;
-        }
+    {
+        const long command = widget_lookup_key (w, parm);
+
+        return command == CK_IgnoreKey ? MSG_NOT_HANDLED : tabset_execute_cmd (t, command);
+    }
+
+    case MSG_ACTION:
+        return tabset_execute_cmd (t, parm);
 
     case MSG_CURSOR:
         if (t->vertical)
@@ -435,7 +455,7 @@ tabset_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *da
         else
         {
             // on the name of the current tab; at the start when it is not seen, inside the widget
-            const int x = tabset_tab_x (t, MAX (t->current, 0));
+            const int x = tabset_tab_x (t, t->current);
 
             widget_gotoyx (w, 0, x >= 0 ? MIN (x + 2, w->rect.cols - 1) : 0);
             return MSG_HANDLED;
@@ -461,23 +481,45 @@ tabset_mouse_callback (Widget *w, mouse_msg_t msg, mouse_event_t *event)
 {
     WTabset *t = TABSET (w);
 
-    if (msg == MSG_MOUSE_DOWN && t->vertical)
+    switch (msg)
     {
-        const int index = tabset_tab_at_line (t, event->y);
+    case MSG_MOUSE_DOWN:
+        widget_select (w);
+        break;
 
-        if (index >= 0 && event->x < tabset_tab_width (tabset_tab (t, index)))
-            tabset_choose (t, index);
-    }
-    else if (msg == MSG_MOUSE_DOWN)
-    {
-        const int index = tabset_tab_at (t, event->x);
+    case MSG_MOUSE_CLICK:
+        if (t->vertical)
+        {
+            const int index = tabset_tab_at_line (t, event->y);
 
-        if (index == TABSET_ARROW_LEFT)
+            if (index >= 0 && event->x < tabset_tab_width (tabset_tab (t, index)))
+                tabset_choose (t, index);
+        }
+        else
+        {
+            const int index = tabset_tab_at (t, event->x);
+
+            if (index == TABSET_ARROW_LEFT)
+                tabset_scroll (t, -1);
+            else if (index == TABSET_ARROW_RIGHT)
+                tabset_scroll (t, 1);
+            else if (index >= 0)
+                tabset_choose (t, index);
+        }
+        break;
+
+    case MSG_MOUSE_SCROLL_UP:
+        if (!t->vertical)
             tabset_scroll (t, -1);
-        else if (index == TABSET_ARROW_RIGHT)
+        break;
+
+    case MSG_MOUSE_SCROLL_DOWN:
+        if (!t->vertical)
             tabset_scroll (t, 1);
-        else if (index >= 0)
-            tabset_choose (t, index);
+        break;
+
+    default:
+        break;
     }
 }
 
@@ -493,7 +535,8 @@ tabset_create (int y, int x, int cols, const char *const *labels, gboolean hotke
     t = g_new0 (WTabset, 1);
     w = WIDGET (t);
     widget_init (w, &r, tabset_callback, tabset_mouse_callback);
-    w->options |= WOP_SELECTABLE | WOP_WANT_HOTKEY;
+    w->options |= WOP_SELECTABLE | WOP_WANT_HOTKEY | WOP_WANT_CURSOR;
+    w->keymap = tabset_map;
     t->tabs = g_ptr_array_new_with_free_func (tabset_tab_free);
     for (; labels != NULL && *labels != NULL; labels++)
     {
@@ -660,6 +703,22 @@ void
 tabset_set_gap (WTabset *t, int gap)
 {
     t->gap = MAX (gap, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Get the total width of all tabs, including gaps.
+ */
+int
+tabset_get_row_width (const WTabset *t)
+{
+    int width = 0;
+    guint i;
+
+    for (i = 0; i < t->tabs->len; i++)
+        width += tabset_tab_width (tabset_tab (t, (int) i)) + (i > 0 ? t->gap : 0);
+    return width;
 }
 
 /* --------------------------------------------------------------------------------------------- */

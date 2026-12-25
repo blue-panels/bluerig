@@ -687,6 +687,10 @@ Listák
 Választógombok
 
 .TP
+\fB[tabset]\fP
+Párbeszédablak lapjai
+
+.TP
 \fB[help]\fP
 Súgóablak
 

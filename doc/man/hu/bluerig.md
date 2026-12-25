@@ -388,6 +388,7 @@ A billentyűkiosztás-fájl szakaszai:
 | [input] | Beviteli sorok |
 | [listbox] | Listák |
 | [radio] | Választógombok |
+| [tabset] | Párbeszédablak lapjai |
 | [help] | Súgóablak |
 | [mcterm] | Terminál |
 

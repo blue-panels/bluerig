@@ -27,6 +27,7 @@
 
 #include "tests/mctest.h"
 
+#include "lib/keybind.h"
 #include "lib/strutil.h"
 #include "lib/tty/key.h"
 #include "lib/widget.h"
@@ -54,6 +55,13 @@ client_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *da
 /* The tabs of a request: [ Params ] is 10 columns, [ Headers ] 11, [ Body ] 8, [ Auth ] 8 */
 static const char *const labels[] = { "&Params", "&Headers", "&Body", "&Auth", NULL };
 
+/* The keys as the [tabset] section of the keymap has them */
+static const global_keymap_t test_map[] = {
+    { KEY_LEFT, CK_Left, "" }, { KEY_RIGHT, CK_Right, "" }, { KEY_UP, CK_Up, "" },
+    { KEY_DOWN, CK_Down, "" }, { KEY_HOME, CK_Top, "" },    { KEY_END, CK_Bottom, "" },
+    { 0, CK_IgnoreKey, "" },
+};
+
 static WTabset *
 new_tabset (int cols)
 {
@@ -74,6 +82,7 @@ static void
 setup (void)
 {
     str_init_strings ("UTF-8");
+    tabset_map = test_map;
 }
 
 static void
@@ -109,6 +118,10 @@ START_TEST (test_tabset_keys)
     // other keys are the owner's
     ck_assert_int_eq (send_message (t, NULL, MSG_KEY, 'x', NULL), MSG_NOT_HANDLED);
 
+    // so are the keys across the row: Down goes on to the widget below the tabs
+    ck_assert_int_eq (send_message (t, NULL, MSG_KEY, KEY_DOWN, NULL), MSG_NOT_HANDLED);
+    ck_assert_int_eq (send_message (t, NULL, MSG_KEY, KEY_UP, NULL), MSG_NOT_HANDLED);
+
     // the hotkey of a tab, from anywhere in the group
     ck_assert_int_eq (send_message (t, NULL, MSG_HOTKEY, 'b', NULL), MSG_HANDLED);
     ck_assert_int_eq (tabset_get_current (t), 2);
@@ -137,6 +150,7 @@ START_TEST (test_tabset_columns)
     ck_assert_int_eq (tabset_tab_at (t, 21), 2);
     ck_assert_int_eq (tabset_tab_at (t, 29), 3);
     ck_assert_int_eq (tabset_tab_at (t, 37), -1);
+    ck_assert_int_eq (tabset_get_row_width (t), 37);
 
     // a note widens its tab
     tabset_set_note (t, 1, "2");
@@ -146,6 +160,7 @@ START_TEST (test_tabset_columns)
     // a gap column belongs to no tab
     tabset_set_note (t, 1, NULL);
     tabset_set_gap (t, 1);
+    ck_assert_int_eq (tabset_get_row_width (t), 40);
     ck_assert_int_eq (tabset_tab_at (t, 9), 0);
     ck_assert_int_eq (tabset_tab_at (t, 10), -1);
     ck_assert_int_eq (tabset_tab_at (t, 11), 1);
@@ -225,6 +240,47 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* A click chooses a tab, the wheel scrolls a row that does not fit */
+START_TEST (test_tabset_mouse)
+{
+    WTabset *t = new_tabset (30);
+    mouse_event_t event = { 0 };
+
+    event.x = 14;
+    WIDGET (t)->mouse_callback (WIDGET (t), MSG_MOUSE_CLICK, &event);
+    ck_assert_int_eq (tabset_get_current (t), 1);
+    ck_assert_int_eq (notified_tab, 1);
+
+    WIDGET (t)->mouse_callback (WIDGET (t), MSG_MOUSE_SCROLL_DOWN, &event);
+    ck_assert_int_eq (tabset_tab_at (t, 4), 1);
+    ck_assert_int_eq (tabset_get_current (t), 1);
+    WIDGET (t)->mouse_callback (WIDGET (t), MSG_MOUSE_SCROLL_UP, &event);
+    ck_assert_int_eq (tabset_tab_at (t, 4), 0);
+
+    widget_destroy (WIDGET (t));
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* No tabs: nothing to choose, and the cursor reads no tab */
+START_TEST (test_tabset_empty)
+{
+    static const char *const none[] = { NULL };
+    WTabset *t = tabset_new_plain (0, 0, 20, none);
+
+    ck_assert_int_eq (tabset_get_current (t), -1);
+    ck_assert_int_eq (tabset_tab_at (t, 0), -1);
+    ck_assert_int_eq (send_message (t, NULL, MSG_KEY, KEY_RIGHT, NULL), MSG_HANDLED);
+    ck_assert_int_eq (tabset_get_current (t), -1);
+    ck_assert_int_eq (send_message (t, NULL, MSG_CURSOR, 0, NULL), MSG_HANDLED);
+
+    widget_destroy (WIDGET (t));
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 int
 main (void)
 {
@@ -237,6 +293,8 @@ main (void)
     tcase_add_test (tc_core, test_tabset_columns);
     tcase_add_test (tc_core, test_tabset_arrows);
     tcase_add_test (tc_core, test_tabset_vertical);
+    tcase_add_test (tc_core, test_tabset_mouse);
+    tcase_add_test (tc_core, test_tabset_empty);
 
     return mctest_run_all (tc_core);
 }

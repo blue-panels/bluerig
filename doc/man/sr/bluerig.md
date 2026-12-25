@@ -381,6 +381,7 @@ ln -s {{sysconfdir}}/bluerig/keymap.vim.ini ~/.config/bluerig/keymap.ini
 | [input] | Линије за унос |
 | [listbox] | Листе |
 | [radio] | Радио дугмад |
+| [tabset] | Картице дијалога |
 | [help] | Прозор помоћи |
 | [mcterm] | Терминал |
 

@@ -380,6 +380,7 @@ ln -s {{sysconfdir}}/bluerig/keymap.vim.ini ~/.config/bluerig/keymap.ini
 | [input] | Строки ввода |
 | [listbox] | Списки |
 | [radio] | Переключатели |
+| [tabset] | Вкладки диалога |
 | [help] | Окно помощи |
 | [mcterm] | Терминал |
 
