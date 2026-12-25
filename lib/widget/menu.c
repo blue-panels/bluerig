@@ -254,9 +254,6 @@ menubar_paint_idx (const WMenuBar *menubar, unsigned int idx, int color)
             widget_gotoyx (menubar, y, x + menu->max_hotkey_len + 3);
             tty_print_string (entry->shortcut);
         }
-
-        // move cursor to the start of entry text
-        widget_gotoyx (menubar, y, x + 1);
     }
 }
 
@@ -304,7 +301,7 @@ menubar_draw_drop (const WMenuBar *menubar)
         if (i != menu->current)
             menubar_paint_idx (menubar, i, MENU_ENTRY_COLOR);
 
-    // on the right frame; the current entry last, to leave the cursor on it
+    // on the right frame
     scrollbar_show (menubar->bar, &r, (long) g_list_length (menu->entries), (long) lines,
                     (long) menu->top, MENU_FRAME_COLOR);
     menubar_paint_idx (menubar, menu->current, MENU_SELECTED_COLOR);
@@ -389,9 +386,6 @@ menubar_draw (const WMenuBar *menubar)
         menubar_fit_top (menubar, MENU (g_list_nth_data (menubar->menu, menubar->current)));
         menubar_draw_drop (menubar);
     }
-    else
-        widget_gotoyx (menubar, 0,
-                       MENU (g_list_nth_data (menubar->menu, menubar->current))->start_x);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -833,8 +827,12 @@ menubar_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *d
         return MSG_NOT_HANDLED;
 
     case MSG_CURSOR:
-        // Put the cursor in a suitable place
-        return MSG_NOT_HANDLED;
+        // an inactive menu does not need the cursor
+        if (!widget_get_state (w, WST_FOCUSED))
+            return MSG_NOT_HANDLED;
+        // the blank corner of the bar: the cursor does not cover the entries
+        widget_gotoyx (w, 0, 0);
+        return MSG_HANDLED;
 
     case MSG_DRAW:
         if (widget_get_state (w, WST_VISIBLE) || menubar_refresh (menubar))
@@ -1180,7 +1178,7 @@ menubar_new (GList *menu)
     w = WIDGET (menubar);
     widget_init (w, &r, menubar_callback, menubar_mouse_callback);
     w->pos_flags = WPOS_KEEP_HORZ | WPOS_KEEP_TOP;
-    w->options |= WOP_TOP_SELECT;
+    w->options |= WOP_TOP_SELECT | WOP_WANT_CURSOR;
     w->keymap = menu_map;
     menubar->remade = -1;
     menubar->bar = scrollbar_new (0, 0, 1, SCROLLBAR_VERTICAL);

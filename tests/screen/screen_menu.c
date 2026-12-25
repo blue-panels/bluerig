@@ -407,6 +407,39 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* an active menu holds the cursor in the corner of the bar, then gives it back to the button */
+START_TEST (test_cursor)
+{
+    int y, x, button_y, button_x;
+
+    widget_update_cursor (WIDGET (dlg));
+    tty_getyx (&button_y, &button_x);
+    ck_assert_int_eq (button_y, 10);
+
+    menubar_activate (bar, TRUE, 0);
+    dlg_process_event (dlg, KEY_DOWN, NULL);
+    widget_draw (WIDGET (dlg));
+    widget_update_cursor (WIDGET (dlg));
+    tty_getyx (&y, &x);
+    ck_assert_int_eq (y, 0);
+    ck_assert_int_eq (x, 0);
+
+    dlg_process_event (dlg, ESC_CHAR, NULL);
+    widget_update_cursor (WIDGET (dlg));
+    tty_getyx (&y, &x);
+    ck_assert_int_eq (y, button_y);
+    ck_assert_int_eq (x, button_x);
+
+    menubar_activate (bar, FALSE, 1);
+    widget_update_cursor (WIDGET (dlg));
+    tty_getyx (&y, &x);
+    ck_assert_int_eq (y, 0);
+    ck_assert_int_eq (x, 0);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* a menu made again when it drops: once a drop; a new name on the bar */
 START_TEST (test_remake_and_name)
 {
@@ -448,6 +481,7 @@ main (void)
     tcase_add_test (tc_core, test_help);
     tcase_add_test (tc_core, test_mouse);
     tcase_add_test (tc_core, test_drag);
+    tcase_add_test (tc_core, test_cursor);
     tcase_add_test (tc_core, test_remake_and_name);
 
     return mctest_run_all (tc_core);
