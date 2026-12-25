@@ -444,7 +444,6 @@ quick_dialog_skip (quick_dialog_t *quick_dlg, int nskip)
             g_ptr_array_free (titles, TRUE);
             item.widget = WIDGET (tabs);
             g_array_append_val (widgets, item);
-            width1 = MAX (width1, tabset_get_row_width (tabs));
 
             pages = pages_new (y + 1, x, 1, 1);
             item.widget = WIDGET (pages);
@@ -502,6 +501,10 @@ quick_dialog_skip (quick_dialog_t *quick_dlg, int nskip)
     }
 
     quick_dlg->rect.cols = MAX (quick_dlg->rect.cols, len);
+    // widen for the tabs up to the screen, a longer row gets the scroll arrows
+    if (tabs != NULL)
+        quick_dlg->rect.cols =
+            MAX (quick_dlg->rect.cols, MIN (tabset_get_row_width (tabs) + 6, COLS));
     /* If the dialog exceeds the screen width by one character, remove one padding space from
        each column. */
     if (have_groupbox && width2 != 0 && quick_dlg->rect.cols == width2 * 2 + 7

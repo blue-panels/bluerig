@@ -32,6 +32,7 @@
 #include "lib/fileloc.h"
 #include "lib/mcconfig.h"
 #include "lib/strutil.h"
+#include "lib/tty/tty.h"  // COLS
 #include "lib/widget.h"
 
 /* --------------------------------------------------------------------------------------------- */
@@ -43,6 +44,8 @@ static Widget *notify_sender;
 static gboolean checked;  // the callback got to its checks
 static gboolean check_layout;
 static unsigned long first_focus_id;
+static int dialog_cols;
+static int first_tab;  // what is in the first column of the tabs
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -74,6 +77,8 @@ dialog_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *da
         {
             checked = TRUE;
             first_focus_id = group_get_current_leaf (GROUP (h))->id;
+            dialog_cols = w->rect.cols;
+            first_tab = tabset_tab_at (PAGES (find (h, pages_id))->tabset, 0);
             dlg_close (h);
         }
         else if (!checked)
@@ -284,6 +289,54 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* @Test */
+START_TEST (test_tabs_wider_than_the_screen)
+{
+    const int cols = COLS;
+    gboolean a = FALSE, b = FALSE, c = FALSE;
+    int i;
+
+    for (i = 0; i < 2; i++)
+    {
+        quick_widget_t quick_widgets[] = {
+            // clang-format off
+            QUICK_START_PAGES (&pages_id),
+                QUICK_PAGE ("The first page"),
+                    QUICK_CHECKBOX ("a", &a, NULL),
+                QUICK_PAGE ("The second page"),
+                    QUICK_CHECKBOX ("b", &b, NULL),
+                QUICK_PAGE ("The third page"),
+                    QUICK_CHECKBOX ("c", &c, NULL),
+            QUICK_STOP_PAGES,
+            QUICK_BUTTONS_OK_CANCEL,
+            QUICK_END,
+            // clang-format on
+        };
+
+        quick_dialog_t qdlg = {
+            .rect = { -1, -1, 0, 20 },
+            .title = "Tabs",
+            .help = NULL,
+            .widgets = quick_widgets,
+            .callback = dialog_callback,
+            .mouse_callback = NULL,
+        };
+
+        // the row of the tabs takes 57 columns
+        COLS = i == 0 ? 80 : 40;
+        checked = FALSE;
+        (void) quick_dialog (&qdlg);
+        ck_assert (checked);
+        ck_assert_int_eq (dialog_cols, i == 0 ? 63 : 40);
+        ck_assert_int_eq (first_tab, i == 0 ? 0 : TABSET_ARROW_LEFT);
+    }
+
+    COLS = cols;
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 int
 main (void)
 {
@@ -296,6 +349,7 @@ main (void)
     // Add new tests here: ***************
     tcase_add_test (tc_core, test_pages_in_a_quick_dialog);
     tcase_add_test (tc_core, test_focus_starts_on_the_first_page);
+    tcase_add_test (tc_core, test_tabs_wider_than_the_screen);
     // ***********************************
 
     return mctest_run_all (tc_core);
