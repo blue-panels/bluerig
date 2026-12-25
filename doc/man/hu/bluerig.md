@@ -576,7 +576,6 @@ ablakban kikapcsolt bővítmény nincs a menüben.
 |  |  |
 |--|--|
 | Általános... | [A behúzások, a sortörés és a szerkesztő többi beállítása](#editor-options) |
-| Mentési mód... | [Kiválasztja, hogyan íródnak ki a fájlok](#edit-save-mode) |
 | Szintaktikus szövegkiemelés | Kézzel, vagy a fájl neve és első sora alapján választja ki a kiemelés szabályait |
 | Megjelenítés... | [A téma és az árnyékok beállítása](#appearance) |
 | Billentyűk... | [Billentyűket párosít a terminál sorozataival](#learn-keys) |

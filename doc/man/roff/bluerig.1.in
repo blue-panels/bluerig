@@ -1029,10 +1029,6 @@ is not in the menu.
 Sets the indents, line wrap and other editor options
 
 .TP
-\fBSave mode...\fP
-Chooses how files are written
-
-.TP
 \fBSyntax highlighting...\fP
 Chooses the highlighting rules by hand, or by the file name and the first line
 
@@ -1203,6 +1199,37 @@ Leaves the offset and the character under the cursor out of the status line
 Resizes windows next to each other together
 
 .PP
+\fBFiles\fP
+
+.TP
+\fBQuick save\fP
+Writes the data straight into the original file. If writing fails, the file may be left incomplete
+
+.TP
+\fBSafe save\fP
+Writes the data to a temporary file and replaces the original with it only when writing is complete
+
+.TP
+\fBDo backups with following extension\fP
+Safe save, and the previous file is kept next to it with the extension of the input line, "~" by default. The next save replaces the backup as well
+
+.TP
+\fBConfirm before saving\fP
+Asks before writing the file
+
+.TP
+\fBCheck POSIX new line\fP
+Asks before the file is written when it has no newline at the end
+
+.TP
+\fBSave file position\fP
+Restores the cursor position when the file is opened
+
+.TP
+\fBAsk to open over\fP
+The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default
+
+.PP
 \fBClipboard\fP
 
 .TP
@@ -1218,19 +1245,7 @@ Uses the clipboard file of mcommander instead of its own
 The path of the shared clipboard file. When the switch is turned on, an empty field gets the path from mcommander, and it can be changed
 
 .PP
-\fBProgram\fP
-
-.TP
-\fBConfirm before saving\fP
-Asks before writing the file
-
-.TP
-\fBSave file position\fP
-Restores the cursor position when the file is opened
-
-.TP
-\fBAsk to open over\fP
-The size of a file above which the editor asks before opening it, with the suffix K or M; 64M by default
+\fBBehavior\fP
 
 .TP
 \fBAuto save setup\fP
@@ -1255,31 +1270,6 @@ The longest time between two clicks that count as a double one; 250 by default
 .TP
 \fBButton repeat, ms\fP
 After how many milliseconds the action of a held mouse button repeats; 100 by default, 999 at most
-
-.SS Edit Save Mode
-.PP
-How a file is written, the same three modes the
-\fIeditor_option_save_mode\fP
-setting takes:
-
-.TP
-\fBQuick save\fP
-Write the data straight into the original file. If writing fails, the file
-may be left incomplete.
-
-.TP
-\fBSafe save\fP
-Write the data to a temporary file, and replace the original with it only
-when writing is complete.
-
-.TP
-\fBDo backups with following extension\fP
-Safe save, and the original is kept under its name with the extension of the
-input line added, "~" by default. A second save replaces the backup as well.
-
-.TP
-\fBCheck POSIX new line\fP
-Ask about the missing newline at the end of the file before it is written.
 
 .SS Appearance
 .PP
@@ -2591,7 +2581,7 @@ A tab between the left margin and the text moves 4 columns, and the file gets sp
 
 .TP
 \fBeditor_option_save_mode\fP
-How the file is written, see Edit Save Mode: 0 \- straight into the file, and a failure while writing leaves it cut short; 1 \- through a temporary file; 2 \- with a backup copy; 0
+How the file is written, see Editor options: 0 \- straight into the file, and a failure while writing leaves it cut short; 1 \- through a temporary file; 2 \- with a backup copy; 0
 
 .TP
 \fBeditor_word_wrap_line_length\fP

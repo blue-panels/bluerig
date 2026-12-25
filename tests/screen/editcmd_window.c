@@ -350,7 +350,7 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* the dialog of the save modes: a backup with an extension of its own */
+/* the command of the save modes opens their tab of the options: a backup with its own extension */
 START_TEST (test_save_mode_dialog)
 {
     answer ("Edit Save Mode", "\033d" T_TAB "\025.bak" T_ENTER);

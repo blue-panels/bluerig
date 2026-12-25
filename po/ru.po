@@ -2238,7 +2238,7 @@ msgstr "Д&елать резервные копии с расширением:"
 
 #: src/editor/editcmd.c:1226
 msgid "Check &POSIX new line"
-msgstr "П&роверка перевода строки в конце файла"
+msgstr "Про&верка перевода строки в конце файла"
 
 #: src/editor/editcmd.c:1235
 msgid "Edit Save Mode"
@@ -2884,6 +2884,10 @@ msgstr "Клипборд"
 #: src/editor/editoptions.c
 msgid "Program"
 msgstr "Программа"
+
+#: src/editor/editoptions.c
+msgid "Behavior"
+msgstr "Поведение"
 
 #: src/editor/editoptions.c
 msgid "Cursor and selection"

@@ -61,6 +61,10 @@
 
 /*** file scope variables ************************************************************************/
 
+static unsigned long pages_id = 0;
+static edit_options_page_t first_page = EDIT_OPTIONS_EDITING;
+static unsigned long save_mode_id = 0;
+static unsigned long backup_ext_id = 0;
 static unsigned long shared_id = 0;
 static unsigned long shared_path_id = 0;
 /* Defer focus until MSG_POST_KEY so the checkbox hotkey cannot take it back. */
@@ -70,6 +74,13 @@ static const char *wrap_str[] = {
     N_ ("&None"),
     N_ ("&Dynamic paragraphing"),
     N_ ("Type &writer wrap"),
+    NULL,
+};
+
+static const char *save_mode_str[] = {
+    N_ ("&Quick save"),
+    N_ ("&Safe save"),
+    N_ ("&Do backups with following extension:"),
     NULL,
 };
 
@@ -183,6 +194,17 @@ edit_path_of_input (const char *text)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The extension is used by the mode with backups only. */
+static void
+edit_options_save_mode_changed (WDialog *h)
+{
+    const WRadio *mode = RADIO (widget_find_by_id (WIDGET (h), save_mode_id));
+
+    widget_disable (widget_find_by_id (WIDGET (h), backup_ext_id), mode->sel != EDIT_DO_BACKUP);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* Enable the path input and query mcommander only if the field is empty. */
 static void
 edit_options_shared_changed (WDialog *h, gboolean on)
@@ -253,6 +275,8 @@ edit_options_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, vo
     {
     case MSG_INIT:
         shared_path_wanted = FALSE;
+        pages_set_current (PAGES (widget_find_by_id (w, pages_id)), first_page);
+        edit_options_save_mode_changed (h);
         widget_disable (widget_find_by_id (w, shared_path_id),
                         !CHECK (widget_find_by_id (w, shared_id))->state);
         return dlg_default_callback (w, sender, msg, parm, data);
@@ -261,6 +285,12 @@ edit_options_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, vo
         if (sender == NULL || sender->id != shared_id)
             break;
         edit_options_shared_changed (h, CHECK (sender)->state);
+        return MSG_HANDLED;
+
+    case MSG_CHANGED_FOCUS:
+        if (sender == NULL || sender->id != save_mode_id)
+            break;
+        edit_options_save_mode_changed (h);
         return MSG_HANDLED;
 
     case MSG_VALIDATE:
@@ -334,12 +364,13 @@ edit_option_set_size (char *text, char **option)
 /* --------------------------------------------------------------------------------------------- */
 
 void
-edit_options_dialog (void)
+edit_options_dialog (edit_options_page_t page)
 {
     char wrap_length[16], tab_spacing[16], esc_timeout[16], history_size[16];
     char click_speed[16], repeat_rate[16];
     char *wrap_result, *tab_result, *esc_result, *history_result;
     char *click_result, *repeat_result, *size_result, *shared_result;
+    char *backup_result;
     char *shared_path;
     int esc_ms = old_esc_mode_timeout / 1000;
     int wrap_mode;
@@ -355,6 +386,7 @@ edit_options_dialog (void)
     if (!i18n_flag)
     {
         i18n_translate_array (wrap_str);
+        i18n_translate_array (save_mode_str);
         i18n_flag = TRUE;
     }
 #endif
@@ -374,12 +406,13 @@ edit_options_dialog (void)
     else
         wrap_mode = 0;
 
+    first_page = page;
     shared_path = shared ? edit_path_with_tilde (clipboard_shared_file) : g_strdup ("");
 
     {
         quick_widget_t quick_widgets[] = {
             // clang-format off
-            QUICK_START_PAGES (NULL),
+            QUICK_START_PAGES (&pages_id),
             QUICK_PAGE (_ ("Editing")),
                 QUICK_START_COLUMNS,
                     QUICK_START_GROUPBOX (_ ("Wrap mode")),
@@ -442,6 +475,21 @@ edit_options_dialog (void)
                         QUICK_CHECKBOX (_ ("&Sticky windows"), &edit_options.sticky_windows, NULL),
                     QUICK_STOP_GROUPBOX,
                 QUICK_STOP_COLUMNS,
+            QUICK_PAGE (_ ("Files")),
+                QUICK_START_GROUPBOX (_ ("Edit Save Mode")),
+                    QUICK_RADIO (3, save_mode_str, &edit_options.save_mode, &save_mode_id),
+                    QUICK_INPUT (edit_options.backup_ext, "edit-backup-ext", &backup_result,
+                                 &backup_ext_id, FALSE, FALSE, INPUT_COMPLETE_NONE),
+                QUICK_STOP_GROUPBOX,
+                QUICK_START_GROUPBOX (_ ("Files")),
+                    QUICK_CHECKBOX (_ ("Confir&m before saving"), &edit_options.confirm_save, NULL),
+                    QUICK_CHECKBOX (_ ("Check &POSIX new line"), &edit_options.check_nl_at_eof,
+                                    NULL),
+                    QUICK_CHECKBOX (_ ("Save file &position"), &edit_options.save_position, NULL),
+                    QUICK_LABELED_INPUT (_ ("Ask to open over:"), input_label_left,
+                                         edit_options.filesize_threshold, "edit-file-size",
+                                         &size_result, NULL, FALSE, FALSE, INPUT_COMPLETE_NONE),
+                QUICK_STOP_GROUPBOX,
             QUICK_PAGE (_ ("Clipboard")),
                 QUICK_START_GROUPBOX (_ ("Clipboard")),
                     QUICK_CHECKBOX (_ ("Copy to the termina&l, OSC 52"), &clipboard_osc52, NULL),
@@ -450,18 +498,8 @@ edit_options_dialog (void)
                                          "edit-clipboard-file", &shared_result, &shared_path_id,
                                          FALSE, FALSE, INPUT_COMPLETE_FILENAMES),
                 QUICK_STOP_GROUPBOX,
-            QUICK_PAGE (_ ("Program")),
+            QUICK_PAGE (_ ("Behavior")),
                 QUICK_START_COLUMNS,
-                    QUICK_START_GROUPBOX (_ ("Files")),
-                        QUICK_CHECKBOX (_ ("Confir&m before saving"), &edit_options.confirm_save,
-                                        NULL),
-                        QUICK_CHECKBOX (_ ("Save file &position"), &edit_options.save_position,
-                                        NULL),
-                        QUICK_LABELED_INPUT (_ ("Ask to open over:"), input_label_left,
-                                             edit_options.filesize_threshold, "edit-file-size",
-                                             &size_result, NULL, FALSE, FALSE,
-                                             INPUT_COMPLETE_NONE),
-                    QUICK_STOP_GROUPBOX,
                     QUICK_START_GROUPBOX (_ ("Settings and history")),
                         QUICK_CHECKBOX (_ ("&Auto save setup"), &auto_save_setup, NULL),
                         QUICK_LABELED_INPUT (_ ("History size:"), input_label_left, history_size,
@@ -530,6 +568,15 @@ edit_options_dialog (void)
     // the value goes to tv_usec, which must stay below one second
     edit_option_set_int (repeat_result, 1, 999, &mou_auto_repeat);
     edit_option_set_size (size_result, &edit_options.filesize_threshold);
+
+    // a backup without an extension would be the file itself
+    if (*backup_result != '\0')
+    {
+        g_free (edit_options.backup_ext);
+        edit_options.backup_ext = backup_result;
+    }
+    else
+        g_free (backup_result);
 
     edit_options.auto_para_formatting = wrap_mode == 1;
     edit_options.typewriter_wrap = wrap_mode == 2;

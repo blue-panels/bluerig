@@ -195,13 +195,13 @@ def options(s):
     """All tabs of the options, a wrong path of the shared clipboard, then a right one."""
     s.wait("hello")
     menu(s, "Options", "General...")
-    for title in ("Text", "Share clipboard", "Auto save"):
+    for title in ("Text", "Safe save", "Share clipboard", "Auto save"):
         s.send(CTRL_PGDN)
         s.wait(title)
     s.send(ESC, 2.5)
     menu(s, "Options", "General...")
-    s.send(CTRL_PGDN)
-    s.send(CTRL_PGDN)
+    for _ in range(3):
+        s.send(CTRL_PGDN)
     s.send(b"\x1be", 6)
     if "enter the path" in s.text():
         s.send(ENTER, 2)

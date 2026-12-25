@@ -97,6 +97,16 @@ typedef enum
     EDIT_DO_BACKUP
 } edit_save_mode_t;
 
+// the tabs of the options dialog, in their order
+typedef enum
+{
+    EDIT_OPTIONS_EDITING = 0,
+    EDIT_OPTIONS_VIEW,
+    EDIT_OPTIONS_FILES,
+    EDIT_OPTIONS_CLIPBOARD,
+    EDIT_OPTIONS_BEHAVIOR
+} edit_options_page_t;
+
 /*** structures declarations (and typedefs of structures)*****************************************/
 
 /*** global variables defined in .c file *********************************************************/
@@ -133,7 +143,6 @@ gboolean edit_runtime_invoke_action (const char *action_id);
 gboolean edit_runtime_invoke_command (long command);
 char *edit_get_shortcut (long command);
 gboolean edit_plugins_ok_to_quit (WDialog *dialog);
-void edit_save_mode_cmd (void);
 off_t edit_move_forward3 (const WEdit *edit, off_t current, long cols, off_t upto);
 long edit_layout_advance_byte (const WEdit *edit, off_t offset, long column);
 gboolean edit_has_fast_ascii_layout (const WEdit *edit);
@@ -299,7 +308,7 @@ void edit_filter_word (WEdit *edit);
 
 gboolean edit_line_is_blank (WEdit *edit, long line);
 gboolean is_break_char (char c);
-void edit_options_dialog (void);
+void edit_options_dialog (edit_options_page_t page);
 void edit_undo_history_cmd (WEdit *edit);
 void edit_undo_one_group (WEdit *edit);
 void format_paragraph (WEdit *edit);

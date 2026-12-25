@@ -1039,10 +1039,6 @@ ablakban kikapcsolt bővítmény nincs a menüben.
 A behúzások, a sortörés és a szerkesztő többi beállítása
 
 .TP
-\fBMentési mód...\fP
-Kiválasztja, hogyan íródnak ki a fájlok
-
-.TP
 \fBSzintaktikus szövegkiemelés\fP
 Kézzel, vagy a fájl neve és első sora alapján választja ki a kiemelés szabályait
 
