@@ -1199,6 +1199,16 @@ rest_help (void)
 
 /* --------------------------------------------------------------------------------------------- */
 
+void
+rest_graphql_help (void)
+{
+    ev_help_t event_data = { REST_GRAPHQL_HELP_FILE, REST_GRAPHQL_HELP_NODE, NULL };
+
+    mc_event_raise (MCEVENT_GROUP_CORE, "help", &event_data);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 char *
 rest_clipboard_text (void)
 {

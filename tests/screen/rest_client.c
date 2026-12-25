@@ -29,6 +29,7 @@
 
 #include <glib/gstdio.h>
 
+#include "lib/event.h"
 #include "lib/plugin-service.h"
 
 #include "src/editor/editdock.h"
@@ -802,6 +803,62 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The window of a title among those of the editor, with the focus */
+static WEditWindow *
+window_titled (const char *start)
+{
+    GList *l;
+
+    for (l = GROUP (dlg)->widgets; l != NULL; l = g_list_next (l))
+        if (edit_window_is_window (CONST_WIDGET (l->data))
+            && !edit_widget_is_editor (CONST_WIDGET (l->data)))
+        {
+            WEditWindow *win = EDIT_WINDOW (l->data);
+            char *title = win->klass->get_title != NULL ? win->klass->get_title (win) : NULL;
+            const gboolean found = title != NULL && g_str_has_prefix (title, start);
+
+            g_free (title);
+            if (found)
+            {
+                widget_select (WIDGET (win));
+                return win;
+            }
+        }
+    ck_abort_msg ("no window %s", start);
+    return NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The file of the help asked for by F1 in a window with this title; the help itself is not shown */
+static char *help_page = NULL;
+
+static gboolean
+help_asked (const gchar *group, const gchar *event, gpointer init, gpointer data)
+{
+    (void) group;
+    (void) event;
+    (void) init;
+    g_free (help_page);
+    help_page = g_strdup (((const ev_help_t *) data)->filename);
+    return FALSE;
+}
+
+static void
+ck_help_of (const char *title, const char *file)
+{
+    ck_assert (mc_event_add (MCEVENT_GROUP_CORE, "help", help_asked, NULL, NULL));
+    g_clear_pointer (&help_page, g_free);
+    (void) window_titled (title);
+    key (KEY_F (1));
+    // that of the client, not of the editor
+    ck_assert_str_eq (help_page != NULL ? help_page : "none", file);
+    g_clear_pointer (&help_page, g_free);
+    mc_event_del (MCEVENT_GROUP_CORE, "help", help_asked, NULL);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* a .graphql file opened: the collections of its directory at the right, the file where the
    window of the request would be; the cursor in an operation marks its lines and its row */
 START_TEST (test_graphql_layout)
@@ -853,6 +910,10 @@ START_TEST (test_graphql_layout)
     ck_shown ("||     8  query Other");
     ck_assert (!shown ("||     3  query Orders"));
     ck_shown ("\xe2\x80\xa2 Q      Other");
+    // the page of the help by the row: of a file of http, of one of GraphQL
+    ck_help_of ("Collections", "graphql.md");
+    key (KEY_HOME);
+    ck_help_of ("Collections", "rest.md");
     (void) error;
     g_free (path);
     edit_options.line_state = FALSE;
@@ -872,33 +933,6 @@ START_TEST (test_graphql_variables)
     ck_file_text ("v.graphql.var", "{\n  \"Q\": {}\n}\n");
 }
 END_TEST
-
-/* --------------------------------------------------------------------------------------------- */
-
-/* The window of a title among those of the editor, with the focus */
-static WEditWindow *
-window_titled (const char *start)
-{
-    GList *l;
-
-    for (l = GROUP (dlg)->widgets; l != NULL; l = g_list_next (l))
-        if (edit_window_is_window (CONST_WIDGET (l->data))
-            && !edit_widget_is_editor (CONST_WIDGET (l->data)))
-        {
-            WEditWindow *win = EDIT_WINDOW (l->data);
-            char *title = win->klass->get_title != NULL ? win->klass->get_title (win) : NULL;
-            const gboolean found = title != NULL && g_str_has_prefix (title, start);
-
-            g_free (title);
-            if (found)
-            {
-                widget_select (WIDGET (win));
-                return win;
-            }
-        }
-    ck_abort_msg ("no window %s", start);
-    return NULL;
-}
 
 /* --------------------------------------------------------------------------------------------- */
 
@@ -1128,6 +1162,7 @@ START_TEST (test_graphql_schema)
     key (KEY_DOWN);
     key (' ');
     ck_shown ("* id");
+    ck_help_of ("Schema", "graphql.md");
 
     g_unsetenv ("XDG_CACHE_HOME");
     g_free (found);
@@ -1225,6 +1260,8 @@ START_TEST (test_graphql_variables_window)
     ck_assert (
         strstr (sent_body, "\"operationName\": \"Other\", \"variables\": {\"a\": 1, \"b\": 2}")
         != NULL);
+    ck_help_of ("Variables", "graphql.md");
+    ck_help_of ("Collections", "graphql.md");
 }
 END_TEST
 

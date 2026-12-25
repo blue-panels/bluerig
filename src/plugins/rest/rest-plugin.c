@@ -800,6 +800,21 @@ rest_tree_activate (edit_tree_t *tree, mctree_node_t *node)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* Whether the cursor of the collections is on a file of GraphQL or on what is in it */
+static gboolean
+rest_tree_is_graphql (const rest_t *r)
+{
+    const mctree_node_t *node = mctree_view_current_node (r->tree->view);
+
+    // the row of the file: under the root, which is not seen
+    while (node != NULL && node->parent != NULL && node->parent->parent != NULL)
+        node = node->parent;
+    return node != NULL && node->key != NULL
+        && (g_str_has_suffix (node->key, ".graphql") || g_str_has_suffix (node->key, ".gql"));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static gboolean
 rest_tree_key (edit_tree_t *tree, mctree_node_t *node, int key)
 {
@@ -809,7 +824,10 @@ rest_tree_key (edit_tree_t *tree, mctree_node_t *node, int key)
     switch (key)
     {
     case KEY_F (1):
-        rest_help ();
+        if (rest_tree_is_graphql (r))
+            rest_graphql_help ();
+        else
+            rest_help ();
         return TRUE;
     case KEY_F (3):
     case KEY_IC:
@@ -1426,7 +1444,7 @@ rest_schema_key (edit_tree_t *tree, mctree_node_t *node, int key)
     switch (key)
     {
     case KEY_F (1):
-        rest_help ();
+        rest_graphql_help ();
         return TRUE;
     case KEY_F (2):
         if (n != NULL)
@@ -2375,11 +2393,21 @@ rest_plugin_key (void *plugin_data, int key, void *edit)
     const rest_text_t *t = window == r->events.window ? &r->events : &r->body;
 
     // F1 in a window of the client is its help: the editor takes F1 before the windows do
-    if (edit == NULL && key == KEY_F (1) && window != NULL
-        && (window == (void *) r->request || window == (void *) r->tree))
+    if (edit == NULL && key == KEY_F (1) && window != NULL)
     {
-        rest_help ();
-        return MC_EPR_OK;
+        if (window == (void *) r->schema_tree || window == (void *) r->vars
+            || window == r->events.window
+            || (window == (void *) r->tree && rest_tree_is_graphql (r))
+            || (window == r->body.window && r->request == NULL))
+        {
+            rest_graphql_help ();
+            return MC_EPR_OK;
+        }
+        if (window == (void *) r->request || window == (void *) r->tree || window == r->body.window)
+        {
+            rest_help ();
+            return MC_EPR_OK;
+        }
     }
     // F5 there closes the socket: the script does
     if (edit == NULL && key == KEY_F (5) && window != NULL && window == r->events.window)
