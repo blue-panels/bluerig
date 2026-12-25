@@ -39,8 +39,14 @@
 #include <stdlib.h>  // atoi(), NULL
 
 #include "lib/global.h"
-#include "lib/tty/key.h"  // old_esc_mode_timeout
+#include "lib/tty/key.h"   // old_esc_mode_timeout, double_click_speed, mou_auto_repeat
+#include "lib/mcconfig.h"  // mc_config_get_home_dir()
+#include "lib/strutil.h"
+#include "lib/util.h"
 #include "lib/widget.h"
+
+#include "src/clipboard.h"  // clipboard_shared_file
+#include "src/setup.h"      // auto_save_setup, save_setup()
 
 #include "editwidget.h"
 #include "edit-impl.h"
@@ -54,6 +60,11 @@
 /*** forward declarations (file scope functions) *************************************************/
 
 /*** file scope variables ************************************************************************/
+
+static unsigned long shared_id = 0;
+static unsigned long shared_path_id = 0;
+/* Defer focus until MSG_POST_KEY so the checkbox hotkey cannot take it back. */
+static gboolean shared_path_wanted = FALSE;
 
 static const char *wrap_str[] = {
     N_ ("&None"),
@@ -144,17 +155,199 @@ edit_reload_syntax (void *data, void *user_data)
 }
 
 /* --------------------------------------------------------------------------------------------- */
+
+static char *
+edit_path_with_tilde (const char *path)
+{
+    const char *home = mc_config_get_home_dir ();
+
+    if (home != NULL && *home != '\0' && g_str_has_prefix (path, home)
+        && IS_PATH_SEP (path[strlen (home)]))
+        return g_strconcat ("~", path + strlen (home), (char *) NULL);
+    return g_strdup (path);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Expand ~/ using the same home directory as edit_path_with_tilde(), which may differ from the
+   account's home directory. */
+static char *
+edit_path_of_input (const char *text)
+{
+    const char *home = mc_config_get_home_dir ();
+
+    if (home != NULL && text[0] == '~' && IS_PATH_SEP (text[1]))
+        return g_strconcat (home, text + 1, (char *) NULL);
+    return tilde_expand (text);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Enable the path input and query mcommander only if the field is empty. */
+static void
+edit_options_shared_changed (WDialog *h, gboolean on)
+{
+    Widget *path = widget_find_by_id (WIDGET (h), shared_path_id);
+
+    widget_disable (path, !on);
+    if (on && input_is_empty (INPUT (path)))
+    {
+        char *file = clipboard_file_of_mcommander ();
+
+        if (file != NULL)
+        {
+            char *shown = edit_path_with_tilde (file);
+
+            input_assign_text (INPUT (path), shown);
+            g_free (shown);
+            g_free (file);
+        }
+        else
+        {
+            message (D_ERROR, MSG_ERROR, "%s",
+                     _ ("mcommander does not tell where its clipboard is:\nenter the path of the "
+                        "file"));
+            // a hotkey selects the checkbox after this callback, unless it already has focus
+            shared_path_wanted =
+                !widget_get_state (widget_find_by_id (WIDGET (h), shared_id), WST_FOCUSED);
+            widget_select_chain (path);
+        }
+    }
+    widget_draw (path);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Validate the shared clipboard path and focus the input on error. */
+static void
+edit_options_shared_check (WDialog *h)
+{
+    Widget *input = widget_find_by_id (WIDGET (h), shared_path_id);
+    char *path;
+
+    if (!CHECK (widget_find_by_id (WIDGET (h), shared_id))->state)
+        return;
+
+    path = edit_path_of_input (input_get_ctext (INPUT (input)));
+    if (!clipboard_file_is_usable (path))
+    {
+        WPages *pages = pages_find (input);
+
+        // reactivate the dialog before showing the validation error
+        widget_set_state (WIDGET (h), WST_ACTIVE, TRUE);
+        message (D_ERROR, MSG_ERROR, _ ("Not a file in a directory that exists:\n%s"), path);
+        if (pages != NULL)
+            pages_select_widget (pages, input);
+    }
+    g_free (path);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static cb_ret_t
+edit_options_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, void *data)
+{
+    WDialog *h = DIALOG (w);
+
+    switch (msg)
+    {
+    case MSG_INIT:
+        shared_path_wanted = FALSE;
+        widget_disable (widget_find_by_id (w, shared_path_id),
+                        !CHECK (widget_find_by_id (w, shared_id))->state);
+        return dlg_default_callback (w, sender, msg, parm, data);
+
+    case MSG_NOTIFY:
+        if (sender == NULL || sender->id != shared_id)
+            break;
+        edit_options_shared_changed (h, CHECK (sender)->state);
+        return MSG_HANDLED;
+
+    case MSG_VALIDATE:
+        if (h->ret_value != B_CANCEL)
+            edit_options_shared_check (h);
+        return MSG_HANDLED;
+
+    case MSG_POST_KEY:
+        if (shared_path_wanted)
+        {
+            shared_path_wanted = FALSE;
+            widget_select_chain (widget_find_by_id (w, shared_path_id));
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return dlg_default_callback (w, sender, msg, parm, data);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/**
+ * Update an option if the input is within the allowed range.
+ *
+ * @param text input string, freed on return
+ * @param min minimum allowed value
+ * @param max maximum allowed value
+ * @param option value to update
+ */
+
+static void
+edit_option_set_int (char *text, int min, int max, int *option)
+{
+    gint64 value;
+
+    if (text != NULL && g_ascii_string_to_signed (text, 10, min, max, &value, NULL))
+        *option = (int) value;
+    g_free (text);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/**
+ * Update an option if the input is a valid file size, such as "64M".
+ *
+ * @param text input string, transferred to the option or freed on return
+ * @param option value to update
+ */
+
+static void
+edit_option_set_size (char *text, char **option)
+{
+    gboolean err = FALSE;
+
+    if (text != NULL && *text != '\0')
+    {
+        (void) parse_integer (text, &err);
+        if (!err)
+        {
+            g_free (*option);
+            *option = text;
+            return;
+        }
+    }
+    g_free (text);
+}
+
+/* --------------------------------------------------------------------------------------------- */
 /*** public functions ****************************************************************************/
 /* --------------------------------------------------------------------------------------------- */
 
 void
 edit_options_dialog (void)
 {
-    char wrap_length[16], tab_spacing[16], esc_timeout[16];
-    char *p, *q, *e;
-    int wrap_mode = 0;
-    gboolean old_syntax_hl;
-    gboolean old_show_control_chars;
+    char wrap_length[16], tab_spacing[16], esc_timeout[16], history_size[16];
+    char click_speed[16], repeat_rate[16];
+    char *wrap_result, *tab_result, *esc_result, *history_result;
+    char *click_result, *repeat_result, *size_result, *shared_result;
+    char *shared_path;
+    int esc_ms = old_esc_mode_timeout / 1000;
+    int wrap_mode;
+    const gboolean old_syntax_hl = edit_options.syntax_highlighting;
+    const gboolean old_show_control_chars = edit_options.show_control_chars;
+    const gboolean old_line_state = edit_options.line_state;
+    const gboolean old_auto_save = auto_save_setup;
+    gboolean shared = clipboard_shared_file != NULL && clipboard_shared_file[0] != '\0';
 
 #ifdef ENABLE_NLS
     static gboolean i18n_flag = FALSE;
@@ -166,13 +359,13 @@ edit_options_dialog (void)
     }
 #endif
 
-    old_show_control_chars = edit_options.show_control_chars;
-    old_syntax_hl = edit_options.syntax_highlighting;
-
     g_snprintf (wrap_length, sizeof (wrap_length), "%d", edit_options.word_wrap_line_length);
     g_snprintf (tab_spacing, sizeof (tab_spacing), "%d", TAB_SIZE);
     // kept in microseconds, asked for in milliseconds
-    g_snprintf (esc_timeout, sizeof (esc_timeout), "%d", old_esc_mode_timeout / 1000);
+    g_snprintf (esc_timeout, sizeof (esc_timeout), "%d", esc_ms);
+    g_snprintf (history_size, sizeof (history_size), "%d", num_history_items_recorded);
+    g_snprintf (click_speed, sizeof (click_speed), "%d", double_click_speed);
+    g_snprintf (repeat_rate, sizeof (repeat_rate), "%d", mou_auto_repeat);
 
     if (edit_options.auto_para_formatting)
         wrap_mode = 1;
@@ -181,52 +374,118 @@ edit_options_dialog (void)
     else
         wrap_mode = 0;
 
+    shared_path = shared ? edit_path_with_tilde (clipboard_shared_file) : g_strdup ("");
+
     {
         quick_widget_t quick_widgets[] = {
             // clang-format off
-            QUICK_START_COLUMNS,
-                QUICK_START_GROUPBOX (_ ("Wrap mode")),
-                    QUICK_RADIO (3, wrap_str, &wrap_mode, NULL),
+            QUICK_START_PAGES (NULL),
+            QUICK_PAGE (_ ("Editing")),
+                QUICK_START_COLUMNS,
+                    QUICK_START_GROUPBOX (_ ("Wrap mode")),
+                        QUICK_RADIO (3, wrap_str, &wrap_mode, NULL),
+                        QUICK_LABELED_INPUT (_ ("Word wrap line length:"), input_label_left,
+                                             wrap_length, "edit-word-wrap", &wrap_result, NULL,
+                                             FALSE, FALSE, INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                    QUICK_START_GROUPBOX (_ ("Tabulation")),
+                        QUICK_CHECKBOX (_ ("&Fake half tabs"), &edit_options.fake_half_tabs, NULL),
+                        QUICK_CHECKBOX (_ ("&Backspace through tabs"),
+                                        &edit_options.backspace_through_tabs, NULL),
+                        QUICK_CHECKBOX (_ ("Fill tabs with &spaces"),
+                                        &edit_options.fill_tabs_with_spaces, NULL),
+                        QUICK_LABELED_INPUT (_ ("Tab spacing:"), input_label_left, tab_spacing,
+                                             "edit-tab-spacing", &tab_result, NULL, FALSE, FALSE,
+                                             INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_NEXT_COLUMN,
+                    QUICK_START_GROUPBOX (_ ("Cursor and selection")),
+                        QUICK_CHECKBOX (_ ("&Return does autoindent"),
+                                        &edit_options.return_does_auto_indent, NULL),
+                        QUICK_CHECKBOX (_ ("Pers&istent selection"),
+                                        &edit_options.persistent_selections, NULL),
+                        QUICK_CHECKBOX (_ ("Dese&lect after copying"),
+                                        &edit_options.drop_selection_on_copy, NULL),
+                        QUICK_CHECKBOX (_ ("Cursor be&yond end of line"),
+                                        &edit_options.cursor_beyond_eol, NULL),
+                        QUICK_CHECKBOX (_ ("C&ursor after inserted block"),
+                                        &edit_options.cursor_after_inserted_block, NULL),
+                        QUICK_CHECKBOX (_ ("&Group undo"), &edit_options.group_undo, NULL),
+                    QUICK_STOP_GROUPBOX,
+                    QUICK_START_GROUPBOX (_ ("Words for completion")),
+                        QUICK_CHECKBOX (_ ("From the w&hole file"),
+                                        &edit_options.complete_from_entire_file, NULL),
+                        QUICK_CHECKBOX (_ ("From &all open files"),
+                                        &edit_options.complete_from_all_files, NULL),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_STOP_COLUMNS,
+            QUICK_PAGE (_ ("View")),
+                QUICK_START_COLUMNS,
+                    QUICK_START_GROUPBOX (_ ("Text")),
+                        QUICK_CHECKBOX (_ ("&Visible trailing spaces"), &edit_options.visible_tws,
+                                        NULL),
+                        QUICK_CHECKBOX (_ ("Visible &tabs"), &edit_options.visible_tabs, NULL),
+                        QUICK_CHECKBOX (_ ("S&how control characters"),
+                                        &edit_options.show_control_chars, NULL),
+                        QUICK_CHECKBOX (_ ("Synta&x highlighting"),
+                                        &edit_options.syntax_highlighting, NULL),
+                        QUICK_CHECKBOX (_ ("Line &numbers"), &edit_options.line_state, NULL),
+                        QUICK_CHECKBOX (_ ("Right &margin"), &edit_options.show_right_margin,
+                                        NULL),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_NEXT_COLUMN,
+                    QUICK_START_GROUPBOX (_ ("Windows")),
+                        QUICK_CHECKBOX (_ ("Full &path of the file"),
+                                        &edit_options.state_full_filename, NULL),
+                        QUICK_CHECKBOX (_ ("Sho&rt status line"), &edit_options.simple_statusbar,
+                                        NULL),
+                        QUICK_CHECKBOX (_ ("&Sticky windows"), &edit_options.sticky_windows, NULL),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_STOP_COLUMNS,
+            QUICK_PAGE (_ ("Clipboard")),
+                QUICK_START_GROUPBOX (_ ("Clipboard")),
+                    QUICK_CHECKBOX (_ ("Copy to the termina&l, OSC 52"), &clipboard_osc52, NULL),
+                    QUICK_CHECKBOX (_ ("Shar&e clipboard with mc"), &shared, &shared_id),
+                    QUICK_LABELED_INPUT (_ ("File:"), input_label_left, shared_path,
+                                         "edit-clipboard-file", &shared_result, &shared_path_id,
+                                         FALSE, FALSE, INPUT_COMPLETE_FILENAMES),
                 QUICK_STOP_GROUPBOX,
-                QUICK_START_GROUPBOX (_ ("Tabulation")),
-                    QUICK_CHECKBOX (_ ("&Fake half tabs"), &edit_options.fake_half_tabs, NULL),
-                    QUICK_CHECKBOX (_ ("&Backspace through tabs"),
-                                    &edit_options.backspace_through_tabs, NULL),
-                    QUICK_CHECKBOX (_ ("Fill tabs with &spaces"),
-                                    &edit_options.fill_tabs_with_spaces, NULL),
-                    QUICK_LABELED_INPUT (_ ("Tab spacing:"), input_label_left, tab_spacing,
-                                         "edit-tab-spacing", &q, NULL, FALSE, FALSE,
-                                         INPUT_COMPLETE_NONE),
-                QUICK_STOP_GROUPBOX,
-                QUICK_START_GROUPBOX (_ ("Keyboard")),
-                    QUICK_LABELED_INPUT (_ ("Esc timeout, ms:"), input_label_left, esc_timeout,
-                                         "edit-esc-timeout", &e, NULL, FALSE, FALSE,
-                                         INPUT_COMPLETE_NONE),
-                QUICK_STOP_GROUPBOX,
-            QUICK_NEXT_COLUMN,
-                QUICK_START_GROUPBOX (_ ("Other options")),
-                    QUICK_CHECKBOX (_ ("&Return does autoindent"),
-                                    &edit_options.return_does_auto_indent, NULL),
-                    QUICK_CHECKBOX (_ ("Confir&m before saving"), &edit_options.confirm_save, NULL),
-                    QUICK_CHECKBOX (_ ("Save file &position"), &edit_options.save_position, NULL),
-                    QUICK_CHECKBOX (_ ("&Visible trailing spaces"), &edit_options.visible_tws,
-                                    NULL),
-                    QUICK_CHECKBOX (_ ("Visible &tabs"), &edit_options.visible_tabs, NULL),
-                    QUICK_CHECKBOX (_ ("S&how control characters"),
-                                    &edit_options.show_control_chars, NULL),
-                    QUICK_CHECKBOX (_ ("Synta&x highlighting"), &edit_options.syntax_highlighting,
-                                    NULL),
-                    QUICK_CHECKBOX (_ ("C&ursor after inserted block"),
-                                    &edit_options.cursor_after_inserted_block, NULL),
-                    QUICK_CHECKBOX (_ ("Pers&istent selection"),
-                                    &edit_options.persistent_selections, NULL),
-                    QUICK_CHECKBOX (_ ("Cursor be&yond end of line"),
-                                    &edit_options.cursor_beyond_eol, NULL),
-                    QUICK_CHECKBOX (_ ("&Group undo"), &edit_options.group_undo, NULL),
-                    QUICK_LABELED_INPUT (_ ("Word wrap line length:"), input_label_left, wrap_length,
-                                         "edit-word-wrap", &p, NULL, FALSE, FALSE, INPUT_COMPLETE_NONE),
-                QUICK_STOP_GROUPBOX,
-            QUICK_STOP_COLUMNS,
+            QUICK_PAGE (_ ("Program")),
+                QUICK_START_COLUMNS,
+                    QUICK_START_GROUPBOX (_ ("Files")),
+                        QUICK_CHECKBOX (_ ("Confir&m before saving"), &edit_options.confirm_save,
+                                        NULL),
+                        QUICK_CHECKBOX (_ ("Save file &position"), &edit_options.save_position,
+                                        NULL),
+                        QUICK_LABELED_INPUT (_ ("Ask to open over:"), input_label_left,
+                                             edit_options.filesize_threshold, "edit-file-size",
+                                             &size_result, NULL, FALSE, FALSE,
+                                             INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                    QUICK_START_GROUPBOX (_ ("Settings and history")),
+                        QUICK_CHECKBOX (_ ("&Auto save setup"), &auto_save_setup, NULL),
+                        QUICK_LABELED_INPUT (_ ("History size:"), input_label_left, history_size,
+                                             "edit-history-size", &history_result, NULL, FALSE,
+                                             FALSE, INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_NEXT_COLUMN,
+                    QUICK_START_GROUPBOX (_ ("Keyboard")),
+                        QUICK_LABELED_INPUT (_ ("Esc timeout, ms:"), input_label_left, esc_timeout,
+                                             "edit-esc-timeout", &esc_result, NULL, FALSE, FALSE,
+                                             INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                    QUICK_START_GROUPBOX (_ ("Mouse")),
+                        QUICK_CHECKBOX (_ ("Clic&k outside closes a dialog"), &mouse_close_dialog,
+                                        NULL),
+                        QUICK_LABELED_INPUT (_ ("Double click, ms:"), input_label_left,
+                                             click_speed, "edit-double-click", &click_result, NULL,
+                                             FALSE, FALSE, INPUT_COMPLETE_NONE),
+                        QUICK_LABELED_INPUT (_ ("Button repeat, ms:"), input_label_left,
+                                             repeat_rate, "edit-mouse-repeat", &repeat_result,
+                                             NULL, FALSE, FALSE, INPUT_COMPLETE_NONE),
+                    QUICK_STOP_GROUPBOX,
+                QUICK_STOP_COLUMNS,
+            QUICK_STOP_PAGES,
             QUICK_BUTTONS_OK_CANCEL,
             QUICK_END,
             // clang-format on
@@ -240,56 +499,46 @@ edit_options_dialog (void)
             .help = "[Editor options]",
             .help_file = MCEDIT_HELP_FILE,
             .widgets = quick_widgets,
-            .callback = NULL,
+            .callback = edit_options_callback,
             .mouse_callback = NULL,
         };
 
         if (quick_dialog (&qdlg) == B_CANCEL)
+        {
+            g_free (shared_path);
             return;
+        }
     }
+
+    g_free (shared_path);
+    g_free (clipboard_shared_file);
+    clipboard_shared_file = shared ? edit_path_of_input (shared_result) : g_strdup ("");
+    g_free (shared_result);
 
     if (!edit_options.cursor_beyond_eol)
         edit_editors_foreach (edit_reset_over_col);
 
-    if (*p != '\0')
-    {
-        edit_options.word_wrap_line_length = atoi (p);
-        if (edit_options.word_wrap_line_length <= 0)
-            edit_options.word_wrap_line_length = DEFAULT_WRAP_LINE_LENGTH;
-        g_free (p);
-    }
-
-    if (*q != '\0')
-    {
-        TAB_SIZE = atoi (q);
-        if (TAB_SIZE <= 0)
-            TAB_SIZE = DEFAULT_TAB_SPACING;
-        g_free (q);
-    }
-
+    edit_option_set_int (wrap_result, 1, G_MAXINT, &edit_options.word_wrap_line_length);
+    edit_option_set_int (tab_result, 1, G_MAXINT, &TAB_SIZE);
     // a single Esc waits this long for the rest of a key before it counts as Esc
-    {
-        const int ms = atoi (e);
+    edit_option_set_int (esc_result, 1, G_MAXINT / 1000, &esc_ms);
+    if (esc_ms != old_esc_mode_timeout / 1000)
+        old_esc_mode_timeout = esc_ms * 1000;
+    // 0: no history is kept
+    edit_option_set_int (history_result, 0, G_MAXINT, &num_history_items_recorded);
+    edit_option_set_int (click_result, 1, G_MAXINT, &double_click_speed);
+    // the value goes to tv_usec, which must stay below one second
+    edit_option_set_int (repeat_result, 1, 999, &mou_auto_repeat);
+    edit_option_set_size (size_result, &edit_options.filesize_threshold);
 
-        if (ms > 0 && ms <= G_MAXINT / 1000)
-            old_esc_mode_timeout = ms * 1000;
-        g_free (e);
-    }
+    edit_options.auto_para_formatting = wrap_mode == 1;
+    edit_options.typewriter_wrap = wrap_mode == 2;
 
-    if (wrap_mode == 1)
+    if (edit_options.line_state != old_line_state)
     {
-        edit_options.auto_para_formatting = TRUE;
-        edit_options.typewriter_wrap = FALSE;
-    }
-    else if (wrap_mode == 2)
-    {
-        edit_options.auto_para_formatting = FALSE;
-        edit_options.typewriter_wrap = TRUE;
-    }
-    else
-    {
-        edit_options.auto_para_formatting = FALSE;
-        edit_options.typewriter_wrap = FALSE;
+        // line numbers are now set by the user, not by plugin markers
+        edit_marker_gutter_forget ();
+        edit_options.line_state_width = edit_options.line_state ? LINE_STATE_WIDTH : 0;
     }
 
     // Load or unload syntax rules if the option has changed
@@ -299,6 +548,10 @@ edit_options_dialog (void)
     // the cached column layout depends on the width of control characters
     if (edit_options.show_control_chars != old_show_control_chars)
         edit_editors_foreach (edit_layout_reset_cb);
+
+    // save immediately because disabling auto-save also prevents saving this change on exit
+    if (old_auto_save && !auto_save_setup)
+        (void) save_setup ();
 }
 
 /* --------------------------------------------------------------------------------------------- */

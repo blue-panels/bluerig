@@ -92,6 +92,7 @@ teardown (void)
     MC_PTR_FREE (clip);
     MC_PTR_FREE (clipboard_store_path);
     MC_PTR_FREE (clipboard_paste_path);
+    MC_PTR_FREE (clipboard_shared_file);
     mc_global.shell = NULL;
     MC_PTR_FREE (shell.path);
 }
@@ -246,6 +247,218 @@ END_TEST
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* fall back to the default clipboard when the shared directory disappears */
+START_TEST (test_shared_file)
+{
+    char *dir = g_dir_make_tmp ("clip-XXXXXX", NULL);
+    char *text = NULL;
+
+    ck_assert_ptr_nonnull (dir);
+    clipboard_shared_file = g_build_filename (dir, "mcedit.clip", (char *) NULL);
+    mctest_assert_true (clipboard_text_to_file (NULL, NULL, NULL, (gpointer) "shared"));
+    mctest_assert_false (g_file_test (clip, G_FILE_TEST_EXISTS));
+    mctest_assert_true (g_file_get_contents (clipboard_shared_file, &text, NULL, NULL));
+    mctest_assert_str_eq (text, "shared");
+    g_free (text);
+    ck_assert_int_eq (g_unlink (clipboard_shared_file), 0);
+    ck_assert_int_eq (g_rmdir (dir), 0);
+
+    mctest_assert_true (clipboard_text_to_file (NULL, NULL, NULL, (gpointer) "own"));
+    text = clip_text ();
+    mctest_assert_str_eq (text, "own");
+    g_free (text);
+    g_free (dir);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* reject relative paths, FIFOs and directories as clipboard files */
+START_TEST (test_shared_file_unusable)
+{
+    char *dir = g_dir_make_tmp ("clip-XXXXXX", NULL);
+    char *pipe_path, *file;
+
+    ck_assert_ptr_nonnull (dir);
+    pipe_path = g_build_filename (dir, "pipe", (char *) NULL);
+    file = g_build_filename (dir, "file", (char *) NULL);
+    ck_assert_int_eq (mkfifo (pipe_path, 0600), 0);
+
+    mctest_assert_true (clipboard_file_is_usable (file));
+    mctest_assert_true (g_file_set_contents (file, "x", -1, NULL));
+    mctest_assert_true (clipboard_file_is_usable (file));
+    mctest_assert_false (clipboard_file_is_usable (pipe_path));
+    mctest_assert_false (clipboard_file_is_usable (dir));
+    mctest_assert_false (clipboard_file_is_usable ("clip"));
+    mctest_assert_false (clipboard_file_is_usable (""));
+    mctest_assert_false (clipboard_file_is_usable (NULL));
+
+    clipboard_shared_file = g_strdup ("clip");
+    g_free (file);
+    file = clipboard_file_path ();
+    mctest_assert_str_eq (file, clip);
+
+    ck_assert_int_eq (g_unlink (pipe_path), 0);
+    g_free (file);
+    file = g_build_filename (dir, "file", (char *) NULL);
+    ck_assert_int_eq (g_unlink (file), 0);
+    ck_assert_int_eq (g_rmdir (dir), 0);
+    g_free (file);
+    g_free (pipe_path);
+    g_free (dir);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* check clipboard permissions and preserve unrelated .info files */
+START_TEST (test_shared_file_others)
+{
+    static const char digest[] = "0123456789abcdef0123456789abcdef";
+    char *dir = g_dir_make_tmp ("clip-XXXXXX", NULL);
+    char *info, *text = NULL;
+    GStatBuf st;
+
+    ck_assert_ptr_nonnull (dir);
+    clipboard_shared_file = g_build_filename (dir, "notes", (char *) NULL);
+    info = g_strconcat (clipboard_shared_file, CLIP_INFO_SUFFIX, (char *) NULL);
+    mctest_assert_true (g_file_set_contents (info, "my own notes", -1, NULL));
+
+    mctest_assert_true (clipboard_text_to_file (NULL, NULL, NULL, (gpointer) "x"));
+    ck_assert_int_eq (g_stat (clipboard_shared_file, &st), 0);
+    ck_assert_int_eq (st.st_mode & 0777, 0600);
+    clipboard_info_write (clipboard_shared_file, digest, TRUE, "UTF-8");
+    mctest_assert_true (g_file_get_contents (info, &text, NULL, NULL));
+    mctest_assert_str_eq (text, "my own notes");
+    g_free (text);
+
+    // a pipe by that name is not read
+    ck_assert_int_eq (g_unlink (info), 0);
+    ck_assert_int_eq (mkfifo (info, 0600), 0);
+    mctest_assert_false (clipboard_paste_is_column (clipboard_shared_file, "x", 1));
+
+    ck_assert_int_eq (g_unlink (info), 0);
+    clipboard_info_write (clipboard_shared_file, digest, TRUE, "UTF-8");
+    clipboard_info_write (clipboard_shared_file, digest, FALSE, NULL);
+    mctest_assert_true (g_file_test (info, G_FILE_TEST_EXISTS));
+    clipboard_info_drop (clipboard_shared_file);
+    mctest_assert_false (g_file_test (info, G_FILE_TEST_EXISTS));
+
+    ck_assert_int_eq (g_unlink (clipboard_shared_file), 0);
+    ck_assert_int_eq (g_rmdir (dir), 0);
+    g_free (info);
+    g_free (dir);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* pass paths containing shell metacharacters as a single argument */
+START_TEST (test_shared_file_to_ext_clip)
+{
+    char *dir = g_dir_make_tmp ("clip-XXXXXX", NULL);
+    char *out = g_build_filename (dir, "out", (char *) NULL);
+    char *text = NULL;
+
+    clipboard_shared_file = g_build_filename (dir, "a b; $(c) 'd'", (char *) NULL);
+    mctest_assert_true (g_file_set_contents (clipboard_shared_file, "text", -1, NULL));
+    clipboard_store_path = g_strdup_printf ("sh -c 'cat \"$1\" > %s' sh", out);
+    mctest_assert_true (clipboard_file_to_ext_clip (NULL, NULL, NULL, NULL));
+    mctest_assert_true (g_file_get_contents (out, &text, NULL, NULL));
+    mctest_assert_str_eq (text, "text");
+
+    ck_assert_int_eq (g_unlink (out), 0);
+    ck_assert_int_eq (g_unlink (clipboard_shared_file), 0);
+    ck_assert_int_eq (g_rmdir (dir), 0);
+    g_free (text);
+    g_free (out);
+    g_free (dir);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* preserve the clipboard symlink when writing private text */
+START_TEST (test_private_symlink)
+{
+    char *real = g_strconcat (clip, ".real", (char *) NULL);
+    ev_clipboard_private_text_to_file_t data = { "secret", FALSE };
+    char *text = NULL;
+    GStatBuf st;
+
+    mctest_assert_true (g_file_set_contents (real, "old", -1, NULL));
+    ck_assert_int_eq (symlink (real, clip), 0);
+    mctest_assert_true (clipboard_private_text_to_file (NULL, NULL, NULL, &data));
+    ck_assert (data.ret);
+    ck_assert (g_file_test (clip, G_FILE_TEST_IS_SYMLINK));
+    mctest_assert_true (g_file_get_contents (real, &text, NULL, NULL));
+    mctest_assert_str_eq (text, "secret");
+    ck_assert_int_eq (g_stat (real, &st), 0);
+    ck_assert_int_eq (st.st_mode & 0777, 0600);
+    g_clear_pointer (&text, g_free);
+
+    ck_assert_int_eq (g_unlink (real), 0);
+    mctest_assert_true (clipboard_private_text_to_file (NULL, NULL, NULL, &data));
+    ck_assert (g_file_test (clip, G_FILE_TEST_IS_SYMLINK));
+    mctest_assert_true (g_file_get_contents (real, &text, NULL, NULL));
+    mctest_assert_str_eq (text, "secret");
+    g_free (text);
+    (void) g_unlink (real);
+    g_free (real);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* where mcommander has its clipfile: in the data directory of the user, not of the system */
+START_TEST (test_file_of_mcommander)
+{
+    static const char script[] = "#!/bin/sh\n"
+                                 "[ \"$1 $LC_ALL\" = '--datadir-info C' ] || exit 1\n"
+                                 "echo '[System data]'\n"
+                                 "echo '    Data directory:  /usr/share/mcommander/'\n"
+                                 "echo\n"
+                                 "echo '[User data]'\n"
+                                 "echo '    Config directory: /etc/'\n"
+                                 "echo \"    Data directory:   $MC_TEST_DATA/\"\n";
+    char *dir = g_dir_make_tmp ("clip-XXXXXX", NULL);
+    char *program, *data, *path, *want;
+
+    mctest_assert_null (clipboard_file_of_datadirs (""));
+    mctest_assert_null (clipboard_file_of_datadirs ("[User data]\n    Data directory: none\n"));
+
+    ck_assert_ptr_nonnull (dir);
+    // in a directory with a blank in its name, that is not there yet
+    data = g_build_filename (dir, "of mc", (char *) NULL);
+    program = g_build_filename (dir, "mcommander", (char *) NULL);
+    path = g_strconcat (dir, ":", g_getenv ("PATH"), (char *) NULL);
+    g_setenv ("PATH", dir, TRUE);
+    mctest_assert_null (clipboard_file_of_mcommander ());
+
+    mctest_assert_true (g_file_set_contents (program, script, -1, NULL));
+    ck_assert_int_eq (g_chmod (program, 0700), 0);
+    g_setenv ("PATH", path, TRUE);
+    g_setenv ("MC_TEST_DATA", data, TRUE);
+    g_free (path);
+    path = clipboard_file_of_mcommander ();
+    want = g_build_filename (data, "mcedit", "mcedit.clip", (char *) NULL);
+    mctest_assert_str_eq (path, want);
+    g_free (path);
+    path = g_path_get_dirname (want);
+    ck_assert_int_eq (g_rmdir (path), 0);
+    ck_assert_int_eq (g_rmdir (data), 0);
+    ck_assert_int_eq (g_unlink (program), 0);
+    ck_assert_int_eq (g_rmdir (dir), 0);
+    g_free (path);
+    g_free (want);
+    g_free (data);
+    g_free (program);
+    g_free (dir);
+}
+END_TEST
+
+/* --------------------------------------------------------------------------------------------- */
+
 int
 main (void)
 {
@@ -272,6 +485,12 @@ main (void)
     tcase_add_test (tc_core, test_to_ext_clip_none);
     tcase_add_test (tc_core, test_from_ext_clip);
     tcase_add_test (tc_core, test_from_ext_clip_nothing);
+    tcase_add_test (tc_core, test_shared_file);
+    tcase_add_test (tc_core, test_shared_file_unusable);
+    tcase_add_test (tc_core, test_shared_file_others);
+    tcase_add_test (tc_core, test_shared_file_to_ext_clip);
+    tcase_add_test (tc_core, test_private_symlink);
+    tcase_add_test (tc_core, test_file_of_mcommander);
 
     result = mctest_run_all (tc_core);
 

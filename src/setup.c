@@ -156,6 +156,8 @@ static const struct
     { "editor_group_undo", &edit_options.group_undo },
     { "editor_state_full_filename", &edit_options.state_full_filename },
     { "editor_sticky_windows", &edit_options.sticky_windows },
+    { "editor_wordcompletion_collect_entire_file", &edit_options.complete_from_entire_file },
+    { "editor_wordcompletion_collect_all_files", &edit_options.complete_from_all_files },
     { "shadows", &mc_global.tty.shadows },
     {
         NULL,
@@ -526,6 +528,8 @@ load_setup (void)
         mc_config_get_string (mc_global.main_config, CONFIG_MISC_SECTION, "clipboard_paste", "");
     clipboard_osc52 =
         mc_config_get_bool (mc_global.main_config, CONFIG_MISC_SECTION, "clipboard_osc52", FALSE);
+    clipboard_shared_file =
+        mc_config_get_string (mc_global.main_config, CONFIG_MISC_SECTION, "clipboard_file", "");
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -556,6 +560,8 @@ save_setup (void)
                           clipboard_paste_path);
     mc_config_set_bool (mc_global.main_config, CONFIG_MISC_SECTION, "clipboard_osc52",
                         clipboard_osc52);
+    mc_config_set_string (mc_global.main_config, CONFIG_MISC_SECTION, "clipboard_file",
+                          clipboard_shared_file);
 
     tmp_profile = mc_config_get_full_path (MC_CONFIG_FILE);
     ret = mc_config_save_to_file (mc_global.main_config, tmp_profile, NULL);
@@ -597,6 +603,7 @@ done_setup (void)
 
     g_free (clipboard_store_path);
     g_free (clipboard_paste_path);
+    g_clear_pointer (&clipboard_shared_file, g_free);
     g_free (mc_global.profile_name);
     g_free (mc_global.tty.color_terminal_string);
     g_free (mc_global.tty.term_color_string);

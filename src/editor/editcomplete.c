@@ -221,15 +221,14 @@ edit_collect_completions (WEdit *edit, off_t word_start, gsize word_len, const c
     mc_search_t *srch;
     off_t last_byte;
     GString *current_word;
-    gboolean entire_file, all_files;
+    gboolean entire_file;
     edit_search_status_msg_t esm;
 
     srch = mc_search_new (match_expr, cp_source);
     if (srch == NULL)
         return NULL;
 
-    entire_file = mc_config_get_bool (mc_global.main_config, CONFIG_APP_SECTION,
-                                      "editor_wordcompletion_collect_entire_file", FALSE);
+    entire_file = edit_options.complete_from_entire_file;
 
     last_byte = entire_file ? edit->buffer.size : word_start;
 
@@ -254,9 +253,7 @@ edit_collect_completions (WEdit *edit, off_t word_start, gsize word_len, const c
                                              last_byte, current_word, max_width);
 
     // collect completions from other buffers
-    all_files = mc_config_get_bool (mc_global.main_config, CONFIG_APP_SECTION,
-                                    "editor_wordcompletion_collect_all_files", TRUE);
-    if (all_files)
+    if (edit_options.complete_from_all_files)
     {
         const WGroup *owner = CONST_GROUP (CONST_WIDGET (edit)->owner);
         gboolean saved_verbose;

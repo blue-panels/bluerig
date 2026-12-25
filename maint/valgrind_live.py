@@ -37,6 +37,7 @@ ENTER = b"\r"
 F5 = b"\x1b[15~"
 TAB = b"\t"
 CTRL_END = b"\x1b[1;5F"
+CTRL_PGDN = b"\x1b[6;5~"
 CTRL_SPACE = b"\x00"
 CTRL_P = b"\x10"
 CTRL_BACKSLASH = b"\x1c"
@@ -188,6 +189,31 @@ def close_window(s):
     s.send(DOWN, 1)
     s.send(DOWN, 1)
     s.send(ENTER, 3)
+
+
+def options(s):
+    """All tabs of the options, a wrong path of the shared clipboard, then a right one."""
+    s.wait("hello")
+    menu(s, "Options", "General...")
+    for title in ("Text", "Share clipboard", "Auto save"):
+        s.send(CTRL_PGDN)
+        s.wait(title)
+    s.send(ESC, 2.5)
+    menu(s, "Options", "General...")
+    s.send(CTRL_PGDN)
+    s.send(CTRL_PGDN)
+    s.send(b"\x1be", 6)
+    if "enter the path" in s.text():
+        s.send(ENTER, 2)
+    else:
+        s.send(TAB)
+    s.send(b"\x01\x0b/no/clip")
+    s.send(ENTER)
+    s.wait("Not a file")
+    s.send(ENTER, 2)
+    s.send(b"\x01\x0b~/clip")
+    s.send(ENTER, 3)
+    quit_editor(s)
 
 
 def windows(count):
@@ -446,6 +472,7 @@ SCENARIOS = {
     "two_files": (idle_quit(12), ["a.txt", "c.md"], None),
     "edit_save": (edit_save, ["a.txt"], None),
     "menus": (menus, ["a.txt"], None),
+    "options": (options, ["a.txt"], None),
     "search": (search, ["a.txt"], None),
     "resize": (resize, ["a.txt"], None),
     "windows_1": (windows(1), ["a.txt"], None),

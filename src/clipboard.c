@@ -57,6 +57,7 @@ char *clipboard_paste_path = NULL;
 
 /* Send the copied text to the terminal by OSC 52 */
 gboolean clipboard_osc52 = FALSE;
+char *clipboard_shared_file = NULL;
 
 /*** file scope macro definitions ****************************************************************/
 
@@ -74,7 +75,7 @@ gboolean clipboard_osc52 = FALSE;
 /*** file scope variables ************************************************************************/
 
 static const int clip_open_flags = O_CREAT | O_WRONLY | O_TRUNC | O_BINARY;
-static const mode_t clip_open_mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+static const mode_t clip_open_mode = S_IRUSR | S_IWUSR;
 
 /* --------------------------------------------------------------------------------------------- */
 /*** file scope functions ************************************************************************/
@@ -159,13 +160,38 @@ clip_send_osc52 (const char *clip_path)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* A shared clipboard may have an unrelated .info file beside it. Only recognized clipboard
+   metadata may be overwritten or removed. */
+static gboolean
+clip_info_is_ours (const char *path)
+{
+    char *data = NULL;
+    gsize i;
+    gboolean ok;
+
+    if (!g_file_test (path, G_FILE_TEST_EXISTS))
+        return TRUE;
+    if (!g_file_test (path, G_FILE_TEST_IS_REGULAR)
+        || !g_file_get_contents (path, &data, NULL, NULL))
+        return FALSE;
+
+    for (i = 0; i < CLIP_DIGEST_LEN && g_ascii_isxdigit (data[i]); i++)
+        ;
+    ok = i == CLIP_DIGEST_LEN
+        && (g_str_has_prefix (data + i, " column ") || g_str_has_prefix (data + i, " text "));
+    g_free (data);
+    return ok;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The clipfile was replaced by text from outside the editor: its info no longer applies */
 static void
 clip_info_drop_home (void)
 {
     char *fname;
 
-    fname = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    fname = clipboard_file_path ();
     clipboard_info_drop (fname);
     g_free (fname);
 }
@@ -210,6 +236,104 @@ clip_paste_normalize (const char *text, size_t len)
 
 /* --------------------------------------------------------------------------------------------- */
 /*** public functions ****************************************************************************/
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Check that the path is absolute, its parent directory exists and the file is either regular or
+ * absent. Writing to a FIFO could block the editor.
+ */
+
+gboolean
+clipboard_file_is_usable (const char *path)
+{
+    char *dir;
+    gboolean ok;
+
+    if (path == NULL || !g_path_is_absolute (path))
+        return FALSE;
+
+    dir = g_path_get_dirname (path);
+    ok = g_file_test (dir, G_FILE_TEST_IS_DIR)
+        && (!g_file_test (path, G_FILE_TEST_EXISTS) || g_file_test (path, G_FILE_TEST_IS_REGULAR));
+    g_free (dir);
+    return ok;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Get the shared clipboard path if usable, otherwise the default path.
+ */
+
+char *
+clipboard_file_path (void)
+{
+    if (clipboard_file_is_usable (clipboard_shared_file))
+        return g_strdup (clipboard_shared_file);
+    return mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Parse the user data directory from the English output of mcommander --datadir-info and build the
+ * clipboard path.
+ *
+ * @return the path, or NULL when the text has no such directory
+ */
+
+char *
+clipboard_file_of_datadirs (const char *text)
+{
+    static const char label[] = "Data directory:";
+    const char *user = strstr (text, "[User data]");
+    const char *line = user != NULL ? strstr (user, label) : NULL;
+    const char *end;
+    char *dir, *path = NULL;
+
+    if (line == NULL)
+        return NULL;
+    line += sizeof (label) - 1;
+    end = strchr (line, '\n');
+    dir = g_strstrip (end != NULL ? g_strndup (line, (gsize) (end - line)) : g_strdup (line));
+    if (g_path_is_absolute (dir))
+        path = g_build_filename (dir, "mcedit", "mcedit.clip", (char *) NULL);
+    g_free (dir);
+    return path;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/**
+ * Get the clipboard path from mcommander and create its parent directory if needed.
+ *
+ * @return the clipboard path, or NULL on failure
+ */
+
+char *
+clipboard_file_of_mcommander (void)
+{
+    char *argv[] = { (char *) "mcommander", (char *) "--datadir-info", NULL };
+    char **env = g_environ_setenv (g_get_environ (), "LC_ALL", "C", TRUE);
+    char *text = NULL, *path = NULL;
+
+    if (g_spawn_sync (NULL, argv, env, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL,
+                      &text, NULL, NULL, NULL)
+        && text != NULL)
+        path = clipboard_file_of_datadirs (text);
+    if (path != NULL)
+    {
+        char *dir = g_path_get_dirname (path);
+
+        if (g_mkdir_with_parents (dir, 0700) != 0)
+            g_clear_pointer (&path, g_free);
+        g_free (dir);
+    }
+    g_free (text);
+    g_strfreev (env);
+    return path;
+}
+
 /* --------------------------------------------------------------------------------------------- */
 
 /**
@@ -263,7 +387,7 @@ gboolean
 clipboard_file_to_ext_clip (const gchar *event_group_name, const gchar *event_name,
                             gpointer init_data, gpointer data)
 {
-    char *tmp, *cmd;
+    char *tmp, *quoted, *cmd;
 
     (void) event_group_name;
     (void) event_name;
@@ -273,7 +397,7 @@ clipboard_file_to_ext_clip (const gchar *event_group_name, const gchar *event_na
     if (!clipboard_osc52 && (clipboard_store_path == NULL || clipboard_store_path[0] == '\0'))
         return TRUE;
 
-    tmp = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    tmp = clipboard_file_path ();
 
     if (clipboard_osc52)
         clip_send_osc52 (tmp);
@@ -284,7 +408,10 @@ clipboard_file_to_ext_clip (const gchar *event_group_name, const gchar *event_na
         return TRUE;
     }
 
-    cmd = g_strconcat (clipboard_store_path, " ", tmp, " 2>/dev/null", (char *) NULL);
+    // quote the user-supplied path to prevent shell expansion
+    quoted = g_shell_quote (tmp);
+    cmd = g_strconcat (clipboard_store_path, " ", quoted, " 2>/dev/null", (char *) NULL);
+    g_free (quoted);
 
     if (cmd != NULL)
         my_system (EXECUTE_AS_SHELL, mc_global.shell->path, cmd);
@@ -347,7 +474,7 @@ clipboard_file_from_ext_clip (const gchar *event_group_name, const gchar *event_
             {
                 char *fname;
 
-                fname = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+                fname = clipboard_file_path ();
                 file = open (fname, clip_open_flags, clip_open_mode);
                 g_free (fname);
 
@@ -390,7 +517,7 @@ clipboard_text_to_file (const gchar *event_group_name, const gchar *event_name, 
     if (text == NULL)
         return FALSE;
 
-    fname = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    fname = clipboard_file_path ();
     file = open (fname, clip_open_flags, clip_open_mode);
 
     if (file == -1)
@@ -432,16 +559,31 @@ clipboard_private_text_to_file (const gchar *event_group_name, const gchar *even
 {
     ev_clipboard_private_text_to_file_t *event_data = data;
     char *path, *dir, *tmp;
+    char real[MC_MAXPATHLEN];
     int fd;
 
     (void) event_group_name;
     (void) event_name;
     (void) init_data;
 
-    path = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    path = clipboard_file_path ();
     dir = g_path_get_dirname (path);
     (void) mkdir (dir, 0700);
     g_free (dir);
+
+    // preserve the symlink by replacing its target; create a missing target before resolving the
+    // path
+    if (g_file_test (path, G_FILE_TEST_IS_SYMLINK) && !g_file_test (path, G_FILE_TEST_EXISTS))
+    {
+        fd = open (path, O_CREAT | O_WRONLY | O_BINARY, clip_open_mode);
+        if (fd != -1)
+            close (fd);
+    }
+    if (mc_realpath (path, real) != NULL)
+    {
+        g_free (path);
+        path = g_strdup (real);
+    }
 
     // Replace the old inode so that open descriptors to a shared clipboard cannot read the text.
     tmp = g_strconcat (path, ".XXXXXX", (char *) NULL);
@@ -489,7 +631,7 @@ clipboard_text_from_file (const gchar *event_group_name, const gchar *event_name
     (void) event_name;
     (void) init_data;
 
-    fname = mc_config_get_full_path (EDIT_HOME_CLIP_FILE);
+    fname = clipboard_file_path ();
     if (!g_file_get_contents (fname, &text, &len, NULL) || len == 0)
     {
         g_free (text);
@@ -512,10 +654,13 @@ clipboard_info_write (const char *clip_path, const char *digest, const gboolean 
     char *path, *line;
 
     path = clip_info_path (clip_path);
-    line = g_strdup_printf ("%s %s %s\n", digest, vertical ? "column" : "text",
-                            codeset != NULL ? codeset : "");
-    g_file_set_contents (path, line, -1, NULL);
-    g_free (line);
+    if (clip_info_is_ours (path))
+    {
+        line = g_strdup_printf ("%s %s %s\n", digest, vertical ? "column" : "text",
+                                codeset != NULL ? codeset : "");
+        g_file_set_contents (path, line, -1, NULL);
+        g_free (line);
+    }
     g_free (path);
 }
 
@@ -535,7 +680,9 @@ clipboard_info_read (const char *clip_path, char *digest, gboolean *vertical, ch
     codeset[0] = '\0';
 
     path = clip_info_path (clip_path);
-    ok = g_file_get_contents (path, &data, NULL, NULL);
+    // a pipe would stop the editor
+    ok =
+        g_file_test (path, G_FILE_TEST_IS_REGULAR) && g_file_get_contents (path, &data, NULL, NULL);
     g_free (path);
     if (!ok)
         return FALSE;
@@ -619,7 +766,8 @@ clipboard_info_drop (const char *clip_path)
     char *path;
 
     path = clip_info_path (clip_path);
-    unlink (path);
+    if (clip_info_is_ours (path))
+        unlink (path);
     g_free (path);
 }
 

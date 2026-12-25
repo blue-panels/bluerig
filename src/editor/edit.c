@@ -109,6 +109,8 @@ edit_options_t edit_options = {
     .simple_statusbar = FALSE,
     .check_nl_at_eof = FALSE,
     .sticky_windows = FALSE,
+    .complete_from_entire_file = FALSE,
+    .complete_from_all_files = TRUE,
 };
 
 int max_undo = 32768;
@@ -326,7 +328,8 @@ edit_insert_stream (WEdit *edit, FILE *f)
 static gboolean
 check_file_access (WEdit *edit, const char *filename_path, struct stat *st)
 {
-    static uintmax_t threshold = UINTMAX_MAX;
+    uintmax_t threshold;
+    gboolean threshold_err = FALSE;
     int file;
     gchar *errmsg = NULL;
     gboolean ret = TRUE;
@@ -365,14 +368,9 @@ check_file_access (WEdit *edit, const char *filename_path, struct stat *st)
     }
 
     // get file size threshold for alarm
-    if (threshold == UINTMAX_MAX)
-    {
-        gboolean err = FALSE;
-
-        threshold = parse_integer (edit_options.filesize_threshold, &err);
-        if (err)
-            threshold = filesize_default_threshold;
-    }
+    threshold = parse_integer (edit_options.filesize_threshold, &threshold_err);
+    if (threshold_err)
+        threshold = filesize_default_threshold;
 
     /*
      * Don't delete non-empty files.
