@@ -680,6 +680,10 @@ Lists
 Radio buttons
 
 .TP
+\fB[tabset]\fP
+Tabs of a dialog
+
+.TP
 \fB[help]\fP
 Help window
 

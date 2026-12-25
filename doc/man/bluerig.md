@@ -381,6 +381,7 @@ The sections of a keymap file:
 | [input] | Input lines |
 | [listbox] | Lists |
 | [radio] | Radio buttons |
+| [tabset] | Tabs of a dialog |
 | [help] | Help window |
 | [mcterm] | Terminal |
 

@@ -679,6 +679,10 @@ Listy
 Przyciski opcji
 
 .TP
+\fB[tabset]\fP
+Karty okna dialogowego
+
+.TP
 \fB[help]\fP
 Okno pomocy
 

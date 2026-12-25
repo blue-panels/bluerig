@@ -679,6 +679,10 @@ ln \-s {{sysconfdir}}/bluerig/keymap.vim.ini ~/.config/bluerig/keymap.ini
 Переключатели
 
 .TP
+\fB[tabset]\fP
+Вкладки диалога
+
+.TP
 \fB[help]\fP
 Окно помощи
 

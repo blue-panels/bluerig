@@ -680,6 +680,10 @@ ln \-s {{sysconfdir}}/bluerig/keymap.vim.ini ~/.config/bluerig/keymap.ini
 Радио дугмад
 
 .TP
+\fB[tabset]\fP
+Картице дијалога
+
+.TP
 \fB[help]\fP
 Прозор помоћи
 
