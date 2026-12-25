@@ -23,7 +23,9 @@
 --                      the version on the request line
 
 local httpfile = require("httpfile")
+local gqlfile = require("gqlfile")
 local curl = require("curl")
+local gqllive = require("gqllive")
 
 local M = {}
 
@@ -31,8 +33,11 @@ local rest = mc.service("rest-ui")
 local viewer = mc.service("viewer")
 
 local TABS = { "Body", "Headers", "Trace", "Tests", "History" }
+local EVENTS = "Events"   -- the tab of a subscription, made when one is opened
 local RESPONSE_SIZE = 40  -- of the screen, percent
 
+-- the files of GraphQL changed in the editor and not saved, by path: { text, parsed }
+local unsaved = {}
 local tabs = {}         -- the windows of the viewer of the response, by tab
 local body = nil        -- { text, file }: the body shown, for F4
 
@@ -101,9 +106,14 @@ local function write_file(path, text)
     return true
 end
 
+local function is_graphql(path)
+    return path:match("%.graphql$") ~= nil or path:match("%.gql$") ~= nil
+end
+
 local function list_files(dir)
     local r = mc.process.run {
-        command = "find -H '" .. dir:gsub("'", "'\\''") .. "' -maxdepth 2 -name '*.http' -type f"
+        command = "find -H '" .. dir:gsub("'", "'\\''") .. "' -maxdepth 2 -type f"
+            .. " \\( -name '*.http' -o -name '*.graphql' -o -name '*.gql' \\)"
             .. " 2>/dev/null | LC_ALL=C sort",
         max_output = 256 * 1024,
     }
@@ -118,10 +128,21 @@ end
 local function load_files()
     st.files = {}
     for _, path in ipairs(list_files(st.dir)) do
-        local text = read(path) or ""
-        local parsed, err = httpfile.parse(text)
-        st.files[#st.files + 1] = { path = path, name = path:sub(#st.dir + 2), text = text,
-                                    parsed = parsed or { vars = {}, requests = {} }, error = err }
+        local live = unsaved[path]
+        local text = live ~= nil and live.text or read(path) or ""
+        local f = { path = path, unsaved = live ~= nil, name = path:sub(#st.dir + 2), text = text }
+        if is_graphql(path) then
+            -- the definitions of GraphQL are edited in their file: no requests of the window
+            local parsed, err = gqlfile.parse(text)
+            f.graphql = parsed or { defs = {} }
+            f.parsed = { vars = {}, requests = {} }
+            f.error = err
+        else
+            local parsed, err = httpfile.parse(text)
+            f.parsed = parsed or { vars = {}, requests = {} }
+            f.error = err
+        end
+        st.files[#st.files + 1] = f
     end
 end
 
@@ -489,6 +510,14 @@ local function show_tree()
     for fi, f in ipairs(st.files) do
         local fid = "f" .. fi
         rows[#rows + 1] = { id = fid, parent = "", label = f.name }
+        -- the operations and the fragments of a file of GraphQL, by the first letter of each
+        for di, d in ipairs(f.graphql ~= nil and f.graphql.defs or {}) do
+            if d.kind ~= "schema" then
+                rows[#rows + 1] = { id = "g" .. fi .. ":" .. di, parent = fid,
+                                    label = d.name or "(anonymous)",
+                                    method = d.kind:sub(1, 1):upper(), in_file = true }
+            end
+        end
         local folders = {}
         for ri, r in ipairs(f.parsed.requests) do
             local name = r.name or (r.method .. " " .. r.url)
@@ -506,6 +535,14 @@ local function show_tree()
         end
     end
     local env = st.api.environment()
+    -- the environment chosen and its values, those of private files hidden; Enter chooses another
+    if env ~= nil and st.api.environment_values ~= nil then
+        rows[#rows + 1] = { id = "env", parent = "", label = "Environment " .. env, open = true }
+        for _, v in ipairs(st.api.environment_values(st.dir)) do
+            rows[#rows + 1] = { id = "env:" .. v.name, parent = "env", in_file = true,
+                                label = v.name .. "  " .. (v.secret and "********" or v.value) }
+        end
+    end
     rest:call("set_tree", { rows = rows,
                             title = env and ("Collections (" .. env .. ")") or "Collections" })
 end
@@ -547,16 +584,36 @@ end
 
 -- A tab of the response: its window of the viewer, made the first time
 local function put_tab(name, title, text)
+    -- the history is a list: Enter on a row of it brings its request back
+    local list = name == "History" or nil
     text = (text ~= nil and text ~= "") and (text .. "\n") or "\n"
     local id = tabs[name]
-    if id ~= nil and viewer:call("set_text", { id = id, text = text }) ~= nil then
+    if id ~= nil and viewer:call("set_text", { id = id, text = text, cursorline = list }) ~= nil then
         viewer:call("set_title", { id = id, title = title })
         viewer:call("scroll_to", { id = id, line = 0 })
         return
     end
     local r = viewer:call("open", { title = title, text = text, place = "bottom",
-                                    size = RESPONSE_SIZE, focus = false })
+                                    size = RESPONSE_SIZE, focus = false, cursorline = list })
     tabs[name] = r ~= nil and r.id or nil
+end
+
+-- What came of a response in a word: a status of GraphQL is 200 with errors in the body too
+function M.outcome(status, errors)
+    if status >= 400 then
+        return "FAIL"
+    end
+    return (errors or 0) > 0 and "ERRORS" or "OK"
+end
+
+-- The outcome, the status, the time and the size of a response, for the frame
+function M.status(shown)
+    local result = shown.result
+    if result.state ~= "complete" then
+        return result.state
+    end
+    return string.format("%s %d  %d ms  %s", M.outcome(result.status, shown.errors), result.status,
+        math.floor((result.total_ms or 0) + 0.5), size_text(result.body_size or 0))
 end
 
 -- The texts of the tabs of a response; nil: none yet
@@ -568,16 +625,14 @@ local function response_texts(shown)
     end
     local result = shown.result
     local ms = math.floor((result.total_ms or 0) + 0.5)
-    local status
+    local status = M.status(shown)
     if result.state == "complete" then
-        status = string.format("%d  %d ms  %s", result.status, ms, size_text(result.body_size or 0))
         if shown.body ~= nil then
             out.Body = table.concat(st.api.body_lines(result, shown.body), "\n")
         elseif shown.error ~= nil then
             out.Body = tostring(shown.error)
         end
     else
-        status = result.state
         out.Body = string.format("%s: %s", result.error_kind or result.state, result.error or "")
     end
     local headers = {}
@@ -605,15 +660,17 @@ local function response_texts(shown)
 end
 
 -- The response in its tabs, Body in front; the status, the time and the size
--- in the title of Body
+-- on the bottom of the frame of each that is of the response
 function M.show_response(shown)
     if st == nil or st.dir == nil then
         return
     end
     local texts, status = response_texts(shown)
     for _, name in ipairs(TABS) do
-        put_tab(name, (name == "Body" and status ~= nil) and (name .. "  " .. status) or name,
-            texts[name])
+        put_tab(name, name, texts[name])
+        if tabs[name] ~= nil and name ~= "History" then
+            viewer:call("set_footer", { id = tabs[name], footer = status or "" })
+        end
     end
     body = nil
     if shown ~= nil and shown.body ~= nil then
@@ -629,8 +686,57 @@ function M.show_response(shown)
     end
 end
 
+-- What the keys of the window of the subscriptions do; they come from the rest plugin
+local EVENTS_KEYS = "F4 Edit  F5 Unsubscribe  F8 Clear"
+
+-- The state of the subscriptions on the frame of their window, and its keys
+function M.show_live_status(feed)
+    if tabs[EVENTS] ~= nil then
+        viewer:call("set_footer", { id = tabs[EVENTS],
+                                    footer = gqllive.frame(feed) .. "  " .. EVENTS_KEYS })
+        rest:call("redraw", {})
+    end
+end
+
+-- The events of the subscriptions that have come, in their window when it is there: the view goes
+-- with the last one, unless the user has gone up to read or has marked some
+function M.show_live(feed)
+    local id = tabs[EVENTS]
+    if id == nil then
+        return
+    end
+    local info = viewer:call("info", { id = id }) or {}
+    if not info.selected then
+        local follow = (info.top or 0) + (info.lines or 0) >= (info.total or 0)
+        local lines = gqllive.lines(feed, info.cols or 80)
+        viewer:call("set_text", { id = id, text = table.concat(lines, "\n") .. "\n" })
+        if follow then
+            viewer:call("scroll_to", { id = id, line = #lines })
+        end
+    end
+    -- F4 there: the events in the editor, a JSON a line
+    rest:call("set_body", { events = true, window = info.window or 0, name = "events.jsonl",
+                            text = gqllive.text(feed) })
+    M.show_live_status(feed)
+end
+
+-- The window of a subscription that starts, in front of the tabs, at its end
+function M.open_live(feed)
+    if tabs[EVENTS] == nil then
+        put_tab(EVENTS, EVENTS, "")
+    end
+    if tabs[EVENTS] ~= nil then
+        viewer:call("show", { id = tabs[EVENTS], focus = false })
+    end
+    M.show_live(feed)
+    if tabs[EVENTS] ~= nil then
+        viewer:call("scroll_to", { id = tabs[EVENTS], line = math.maxinteger // 2 })
+    end
+end
+
 -- The windows of the response go with those of the client
 local function close_response()
+    st.api.disconnect()
     for name, id in pairs(tabs) do
         viewer:call("close", { id = id })
         tabs[name] = nil
@@ -822,6 +928,148 @@ function M.busy(on)
     rest:call("busy", { busy = on and true or false })
 end
 
+-- The definition of GraphQL of a row "g<file>:<definition>", found again in
+-- its file as it is now: the file and the definition; nil when it is gone
+local function graphql_def(id)
+    local fi, di = (id or ""):match("^g(%d+):(%d+)$")
+    local f = fi and st.files[tonumber(fi)]
+    local d = f and f.graphql.defs[tonumber(di)]
+    if d == nil then
+        return nil
+    end
+    local index = 0
+    for k = 1, tonumber(di) do
+        if f.graphql.defs[k].kind == d.kind and f.graphql.defs[k].name == d.name then
+            index = index + 1
+        end
+    end
+    load_files()
+    show_tree()
+    for _, nf in ipairs(st.files) do
+        if nf.path == f.path then
+            local seen = 0
+            for _, nd in ipairs(nf.graphql ~= nil and nf.graphql.defs or {}) do
+                if nd.kind == d.kind and nd.name == d.name then
+                    seen = seen + 1
+                    if seen == index then
+                        return nf, nd
+                    end
+                end
+            end
+        end
+    end
+    return nil
+end
+
+-- A file changed in the editor is not written over from here: told so
+local function told_unsaved(f)
+    if f.unsaved then
+        mc.ui.message("REST", f.name .. " has changes not saved: F2 in the editor first")
+    end
+    return f.unsaved
+end
+
+-- A new collection: a file of GraphQL in the directory of the others, with the
+-- address of its server and a first query, open in the editor
+function M.new_collection()
+    local r = mc.ui.dialog {
+        title = "New collection",
+        width = 60,
+        controls = {
+            { type = "label", text = "Its name, that of a file .graphql:" },
+            { id = "name", type = "input", value = "", expand_x = true },
+            { type = "label", text = "The address of the server:" },
+            { id = "url", type = "input", value = "http://localhost:4000/graphql", expand_x = true },
+            { type = "hbox", expand_x = true, controls = {
+                { type = "spacer", expand_x = true },
+                { id = "ok", type = "button", label = "&OK", default = true },
+                { id = "cancel", type = "button", label = "&Cancel", cancel = true },
+            } },
+        },
+    }
+    if r == nil or r.button ~= "ok" then
+        return
+    end
+    local name = r.values.name:match("^%s*(.-)%s*$")
+    local url = r.values.url:match("^%s*(.-)%s*$")
+    if name == "" or name:find("[/%c]") ~= nil or name:sub(1, 1) == "." then
+        mc.ui.message("REST", "A collection has a name, with no / in it and no dot first")
+        return
+    end
+    if not is_graphql(name) then
+        name = name .. ".graphql"
+    end
+    local path = st.dir .. "/" .. name
+    local _, _, code = read(path)
+    if code ~= 2 then -- ENOENT
+        mc.ui.message("REST", name .. " is there already")
+        return
+    end
+    if not write_file(path, "# @endpoint " .. url .. "\n\nquery Example {\n  __typename\n}\n") then
+        return
+    end
+    load_files()
+    show_tree()
+    rest:call("show_file", { path = path, line = 3, column = 7 })
+end
+
+-- A new operation at the end of the file of GraphQL of the row id, the cursor
+-- of the editor in it
+local function new_operation(f)
+    if told_unsaved(f) then
+        return
+    end
+    local name = ask("New operation", "The name of the query:", "NewQuery")
+    if name == nil then
+        return
+    end
+    if not name:match("^[%a_][%w_]*$") then
+        mc.ui.message("REST", "A name of GraphQL is letters, digits and _, a letter first")
+        return
+    end
+    local text, err = read(f.path)
+    if text == nil then
+        mc.ui.message("REST", "Cannot read " .. f.path .. ": " .. tostring(err))
+        return
+    end
+    local nl = text:find("\r\n", 1, true) ~= nil and "\r\n" or "\n"
+    local sep = (text == "" or text:match("\n$")) and "" or nl
+    local line = select(2, (text .. sep):gsub("\n", "")) + (text == "" and 1 or 2)
+    local new = text .. sep .. (text == "" and "" or nl) .. "query " .. name .. " {" .. nl .. "  "
+        .. nl .. "}" .. nl
+    if not write_file(f.path, new) then
+        return
+    end
+    load_files()
+    show_tree()
+    rest:call("show_file", { path = f.path, line = line + 1, column = 3 })
+end
+
+-- The definition of the row taken out of its file, with its blocks, once asked
+local function delete_definition(id)
+    local f, d = graphql_def(id)
+    if d == nil then
+        mc.ui.message("REST", "The file changed. Choose the definition again in Collections")
+        return
+    end
+    if told_unsaved(f) then
+        return
+    end
+    if not confirm("Delete", "Delete the " .. d.kind .. " " .. (d.name or "(anonymous)") .. "?") then
+        return
+    end
+    if read(f.path) ~= f.text then
+        load_files()
+        show_tree()
+        mc.ui.message("REST", "The file changed. Choose the definition again in Collections")
+        return
+    end
+    if write_file(f.path, gqlfile.remove(f.text, d)) then
+        load_files()
+        show_tree()
+    end
+end
+
 local function new_request(id)
     local fi = tonumber((id or ""):match("^f?(%d+)")) or (st.sel and st.sel.file) or 1
     local target = st.files[fi]
@@ -920,6 +1168,13 @@ local function delete_request(id)
     end
 end
 
+-- The file of GraphQL of a row, of the file or of one of its definitions
+local function graphql_file_of(id)
+    local fi = (id or ""):match("^g(%d+):") or (id or ""):match("^f(%d+)$")
+    local f = fi and st.files[tonumber(fi)]
+    return f ~= nil and f.graphql ~= nil and f or nil
+end
+
 local function on_event(args)
     if args.what == "close" then
         close_response()
@@ -927,12 +1182,24 @@ local function on_event(args)
         st.draft = nil
         return
     end
+    if args.what == "disconnect" then
+        st.api.disconnect()
+        return
+    end
+    if args.what == "clear_events" then
+        st.api.clear_events()
+        return
+    end
     if args.what == "open" then
         st.dir = args.dir or st.dir or (os.getenv("PWD") or ".")
         load_files()
         st.sel, st.draft = nil, nil
-        if st.files[1] ~= nil and #st.files[1].parsed.requests > 0 then
-            st.sel = { file = 1, req = 1 }
+        -- the first request of the files, those of GraphQL having none
+        for fi, f in ipairs(st.files) do
+            if #f.parsed.requests > 0 then
+                st.sel = { file = fi, req = 1 }
+                break
+            end
         end
         show_tree()
         show_request()
@@ -943,6 +1210,10 @@ local function on_event(args)
         return
     end
     local what = args.what
+    -- the rows of the environment are no requests: nothing is made or deleted there
+    if (what == "new" or what == "delete") and (args.id or ""):match("^env") then
+        return
+    end
     if what == "tree" then
         -- the row of the tree is of the files as they were: changed since, the
         -- tree is made again and the request found in them as they are
@@ -971,6 +1242,14 @@ local function on_event(args)
     elseif what == "env" then
         st.api.choose_environment(st.dir)
         show_tree()
+    elseif what == "file" and (args.id or ""):match("^env") then
+        st.api.choose_environment(st.dir)
+        show_tree()
+    elseif what == "file" and (args.id or ""):match("^g") then
+        local f, d = graphql_def(args.id)
+        if d ~= nil then
+            rest:call("show_file", { path = f.path, line = d.line, column = d.col })
+        end
     elseif what == "file" then
         local fi, ri = (args.id or ""):match("^(%d+):?(%d*)$")
         local f = fi and st.files[tonumber(fi)] or st.files[tonumber((args.id or ""):match("^f(%d+)") or 0)]
@@ -978,6 +1257,10 @@ local function on_event(args)
         if f ~= nil then
             rest:call("show_file", { path = f.path, line = r and r.line or 1 })
         end
+    elseif what == "new_collection" then
+        M.new_collection()
+    elseif what == "new" and graphql_file_of(args.id) ~= nil then
+        new_operation(graphql_file_of(args.id))
     elseif what == "new" then
         if not leave() then
             return
@@ -988,6 +1271,8 @@ local function on_event(args)
         show_request()
         -- the new request in front, to be filled
         rest:call("open", {})
+    elseif what == "delete" and (args.id or ""):match("^g") then
+        delete_definition(args.id)
     elseif what == "delete" then
         if delete_request(args.id) then
             st.draft = nil
@@ -1001,7 +1286,8 @@ end
 
 -- Listen to the windows.  api is what init.lua lends: send (file, request,
 -- dir, path, scripts) -> err, running, cancel, response, body_lines,
--- environment, choose_environment (dir), history, dir_of
+-- environment, choose_environment (dir), history, dir_of, disconnect: close
+-- the subscriptions, clear_events
 function M.attach(api)
     st = { api = api, dir_of = api.dir_of, files = {} }
     if not subscribed then
@@ -1017,6 +1303,9 @@ function M.attach(api)
                     tabs[name] = nil
                     if name == "Body" then
                         rest:call("set_body", { window = 0 })
+                    elseif name == EVENTS then
+                        rest:call("set_body", { events = true, window = 0 })
+                        st.api.disconnect()
                     end
                 end
             end
@@ -1078,6 +1367,97 @@ end
 -- Whether the windows of the client are open
 function M.is_open()
     return st ~= nil and st.dir ~= nil
+end
+
+-- The files read again and their tree, a file of the editor saved
+function M.reload()
+    if M.is_open() then
+        load_files()
+        show_tree()
+    end
+end
+
+-- The text of a file of GraphQL in the editor, as it is typed: the collections
+-- show its definitions, saved or not.  parsed nil: a text that does not read
+-- leaves them as they are; text nil: the file is as on the disk again
+function M.follow_text(path, text, parsed)
+    if text == nil then
+        unsaved[path] = nil
+        return
+    end
+    if not M.is_open() or parsed == nil then
+        return
+    end
+    for _, f in ipairs(st.files) do
+        if f.path == path and f.graphql ~= nil and f.text ~= text then
+            local function names(defs)
+                local out = {}
+                for _, d in ipairs(defs) do
+                    out[#out + 1] = d.kind .. " " .. (d.name or "")
+                end
+                return table.concat(out, "\n")
+            end
+            local same = names(f.graphql.defs) == names(parsed.defs)
+            unsaved[path] = read(path) ~= text and { text = text } or nil
+            f.graphql, f.text, f.error, f.unsaved = parsed, text, nil, unsaved[path] ~= nil
+            if not same then
+                show_tree()
+            end
+        end
+    end
+end
+
+-- Whether a window of the viewer is the history
+function M.is_history(id)
+    return tabs.History ~= nil and tabs.History == id
+end
+
+-- The history in its tab, when it is there
+function M.renew_history()
+    if M.is_open() and tabs.History ~= nil then
+        put_tab("History", "History", table.concat(st.api.history(), "\n"))
+    end
+end
+
+-- The history in its tab, in front; false when there is none
+function M.show_history()
+    if not M.is_open() or tabs.History == nil then
+        return false
+    end
+    put_tab("History", "History", table.concat(st.api.history(), "\n"))
+    return viewer:call("show", { id = tabs.History, focus = true }) ~= nil
+end
+
+-- The row of the definition of GraphQL d of the file path, read as the
+-- editor has it, marked in the tree: by its kind and name, the same name
+-- counted in its order
+function M.select_definition(path, parsed, d)
+    if not M.is_open() then
+        return
+    end
+    local index = 0
+    for _, other in ipairs(parsed.defs) do
+        if other.kind == d.kind and other.name == d.name then
+            index = index + 1
+        end
+        if other == d then
+            break
+        end
+    end
+    for fi, f in ipairs(st.files) do
+        if f.path == path and f.graphql ~= nil then
+            local seen = 0
+            for di, nd in ipairs(f.graphql.defs) do
+                if nd.kind == d.kind and nd.name == d.name then
+                    seen = seen + 1
+                    if seen == index then
+                        rest:call("select_row", { id = "g" .. fi .. ":" .. di })
+                        return
+                    end
+                end
+            end
+        end
+    end
 end
 
 -- A command of curl of the clipboard into the window of the request

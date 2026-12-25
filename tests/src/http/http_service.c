@@ -30,6 +30,7 @@
 #undef G_DISABLE_ASSERT
 
 #include <poll.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -80,6 +81,8 @@ static mc_service_call_fn service_fn = NULL;
 static void *service_data = NULL;
 static GThread *main_thread = NULL;
 static GPtrArray *signals = NULL;  // GVariant, the arguments of "finished"
+static guint messages = 0;         // the signals "message"
+static guint ticks = 0;            // the signals "tick"
 
 static gboolean
 host_register (mc_editor_host_t *host, const char *name, mc_service_call_fn call, void *data,
@@ -106,9 +109,21 @@ host_emit (mc_editor_host_t *host, const char *name, const char *signal, GVarian
 {
     (void) host;
     g_assert_cmpstr (name, ==, "http");
-    g_assert_cmpstr (signal, ==, "finished");
     // never from the thread of libcurl
     g_assert_true (g_thread_self () == main_thread);
+    if (strcmp (signal, "message") == 0 || strcmp (signal, "tick") == 0)
+    {
+        // the id alone: every script hears it
+        g_variant_ref_sink (args);
+        g_assert_cmpuint (g_variant_n_children (args), ==, 1);
+        g_variant_unref (args);
+        if (*signal == 'm')
+            messages++;
+        else
+            ticks++;
+        return;
+    }
+    g_assert_cmpstr (signal, ==, "finished");
     g_ptr_array_add (signals, g_variant_ref_sink (args));
 }
 
@@ -281,6 +296,210 @@ test_service (void)
     g_variant_unref (call_ok ("close_session", g_variant_new_parsed ("{'session': <%s>}", b)));
     g_free (a);
     g_free (b);
+}
+
+static char *
+start_socket (const char *session, const char *path)
+{
+    char *url = g_strdup_printf ("ws://127.0.0.1:%d%s", server->port, path);
+    GVariant *r = call_ok ("start",
+                           g_variant_new_parsed ("{'session': <%s>, 'method': <'GET'>, "
+                                                 "'url': <%s>}",
+                                                 session, url));
+    char *id = string_of (r, "id");
+
+    g_variant_unref (r);
+    g_free (url);
+    return id;
+}
+
+static void
+send_text (const char *session, const char *id, const char *text)
+{
+    g_variant_unref (call_ok (
+        "send",
+        g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'text': <%s>}", session, id, text)));
+}
+
+/* Receive into @texts until it has @count of them, and the socket is open; FALSE in 10 s */
+static gboolean
+receive (const char *session, const char *id, GPtrArray *texts, guint count)
+{
+    const gint64 until = g_get_monotonic_time () + 10 * G_USEC_PER_SEC;
+    gboolean opened = FALSE;
+
+    for (;;)
+    {
+        struct pollfd p = { .fd = channel_fd, .events = POLLIN };
+        GVariant *r = call_ok ("receive", id_args (session, id));
+        const char **list = NULL;
+        gint64 dropped = -1;
+        gsize i;
+
+        g_assert_true (g_variant_lookup (r, "opened", "b", &opened));
+        g_assert_true (g_variant_lookup (r, "messages", "^a&s", &list));
+        g_assert_true (g_variant_lookup (r, "dropped", "x", &dropped));
+        g_assert_cmpint (dropped, ==, 0);
+        for (i = 0; list[i] != NULL; i++)
+            g_ptr_array_add (texts, g_strdup (list[i]));
+        g_free (list);
+        g_variant_unref (r);
+        if (opened && texts->len >= count)
+            return TRUE;
+        if (g_get_monotonic_time () > until)
+            return FALSE;
+        if (channel_fd < 0)
+            g_usleep (10000);
+        else if (poll (&p, 1, 50) > 0)
+            channel_fn (channel_fd, channel_info);
+    }
+}
+
+/* How the socket @id has ended, once it has: "state kind error" */
+static char *
+socket_end (const char *session, const char *id)
+{
+    char *state, *kind = NULL, *error = NULL, *all;
+    GVariant *r;
+
+    g_assert_true (wait_signals (1, 10000));
+    r = call_ok ("result", id_args (session, id));
+    state = string_of (r, "state");
+    (void) g_variant_lookup (r, "error_kind", "s", &kind);
+    (void) g_variant_lookup (r, "error", "s", &error);
+    all = g_strjoin (" ", state, kind != NULL ? kind : "-", error != NULL ? error : "-",
+                     (char *) NULL);
+    g_free (state);
+    g_free (kind);
+    g_free (error);
+    g_variant_unref (r);
+    g_variant_unref (call_ok ("release", id_args (session, id)));
+    g_ptr_array_set_size (signals, 0);
+    return all;
+}
+
+static void
+test_socket (void)
+{
+    static const struct
+    {
+        const char *text;
+        const char *end;
+    } ends[] = {
+        { "bye", "complete - -" },
+        { "deny", "error closed the server has closed it: 4401 no entry" },
+        { "drop", "error closed the server has dropped the connection" },
+    };
+    GPtrArray *texts = g_ptr_array_new_with_free_func (g_free);
+    char *s = open_session (), *id, *end, *plain;
+    char *ids[6];
+    GError *error = NULL;
+    gsize i;
+
+    if (!http_curl_websockets ())
+    {
+        g_test_skip ("libcurl without WebSockets");
+        g_ptr_array_free (texts, TRUE);
+        g_free (s);
+        return;
+    }
+
+    g_ptr_array_set_size (signals, 0);
+    messages = 0;
+    id = start_socket (s, "/ws");
+    // not before the handshake
+    g_assert_null (call (
+        "send", g_variant_new_parsed ("{'session': <%s>, 'id': <%s>, 'text': <'early'>}", s, id),
+        &error));
+    g_assert_cmpstr (error->message, ==, "not_open");
+    g_clear_error (&error);
+    g_assert_true (receive (s, id, texts, 0));
+    g_assert_cmpuint (messages, ==, 1);
+
+    // there and back, a message in two frames, and one larger than the buffer
+    send_text (s, id, "hello");
+    send_text (s, id, "split");
+    send_text (s, id, "big");
+    g_assert_true (receive (s, id, texts, 3));
+    g_assert_cmpstr ((char *) g_ptr_array_index (texts, 0), ==, "hello");
+    g_assert_cmpstr ((char *) g_ptr_array_index (texts, 1), ==, "one message");
+    g_assert_cmpuint (strlen ((char *) g_ptr_array_index (texts, 2)), ==, 100000);
+
+    // a text longer than a frame of libcurl goes whole
+    plain = g_strnfill (300000, 'y');
+    g_ptr_array_set_size (texts, 0);
+    send_text (s, id, plain);
+    g_assert_true (receive (s, id, texts, 1));
+    g_assert_cmpuint (texts->len, ==, 1);
+    g_assert_cmpstr ((char *) g_ptr_array_index (texts, 0), ==, plain);
+    g_free (plain);
+
+    // many, in their order
+    g_ptr_array_set_size (texts, 0);
+    send_text (s, id, "many");
+    g_assert_true (receive (s, id, texts, 1000));
+    g_assert_cmpuint (texts->len, ==, 1000);
+    for (i = 0; i < 1000; i++)
+        g_assert_cmpint (atoi ((char *) g_ptr_array_index (texts, i)), ==, (int) i);
+
+    // the seconds of it
+    ticks = 0;
+    g_assert_false (wait_signals (1, 2500));
+    g_assert_cmpuint (ticks, >=, 2);
+    g_assert_cmpuint (ticks, <=, 3);
+
+    // the user goes
+    g_variant_unref (call_ok ("cancel", id_args (s, id)));
+    end = socket_end (s, id);
+    g_assert_cmpstr (end, ==, "cancelled - -");
+    g_free (end);
+    g_free (id);
+
+    // the server goes
+    for (i = 0; i < G_N_ELEMENTS (ends); i++)
+    {
+        id = start_socket (s, "/ws");
+        g_assert_true (receive (s, id, texts, 0));
+        send_text (s, id, ends[i].text);
+        end = socket_end (s, id);
+        g_assert_cmpstr (end, ==, ends[i].end);
+        g_free (end);
+        g_free (id);
+    }
+
+    // no socket there
+    id = start_socket (s, "/missing");
+    end = socket_end (s, id);
+    g_assert_true (g_str_has_prefix (end, "error refused "));
+    g_free (end);
+    g_free (id);
+
+    // open sockets leave the requests their connections
+    for (i = 0; i < G_N_ELEMENTS (ids); i++)
+    {
+        ids[i] = start_socket (s, "/ws");
+        g_assert_true (receive (s, ids[i], texts, 0));
+    }
+    id = start (s, "/ok");
+    g_assert_null (call ("receive", id_args (s, id), &error));
+    g_assert_nonnull (strstr (error->message, "no WebSocket"));
+    g_clear_error (&error);
+    end = socket_end (s, id);
+    g_assert_cmpstr (end, ==, "complete - -");
+    g_free (end);
+    g_free (id);
+    for (i = 0; i < G_N_ELEMENTS (ids); i++)
+    {
+        g_variant_unref (call_ok ("cancel", id_args (s, ids[i])));
+        end = socket_end (s, ids[i]);
+        g_assert_cmpstr (end, ==, "cancelled - -");
+        g_free (end);
+        g_free (ids[i]);
+    }
+
+    g_variant_unref (call_ok ("close_session", g_variant_new_parsed ("{'session': <%s>}", s)));
+    g_free (s);
+    g_ptr_array_free (texts, TRUE);
 }
 
 static void
@@ -628,6 +847,7 @@ main (int argc, char **argv)
     {
         server = test_server_start ();
         g_test_add_func ("/http-service/calls", test_service);
+        g_test_add_func ("/http-service/socket", test_socket);
         g_test_add_func ("/http-service/busy", test_busy);
         g_test_add_func ("/http-service/save", test_save);
         g_test_add_func ("/http-service/cookies-auth", test_cookies_auth);

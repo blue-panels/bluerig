@@ -139,6 +139,7 @@ lsp_config_backend_parse (JsonNode *node, guint index, GError **error)
     backend->single_file = TRUE;
     backend->enabled = TRUE;
     backend->autostart = LSP_WHEN_UNSET;
+    backend->completion_on_trigger = LSP_WHEN_UNSET;
 
     member = json_object_get_member (o, "id");
     if (member == NULL || !JSON_NODE_HOLDS_VALUE (member)
@@ -224,6 +225,10 @@ lsp_config_backend_parse (JsonNode *node, guint index, GError **error)
 
     member = json_object_get_member (o, "autostart");
     if (member != NULL && !lsp_config_when (member, where, &backend->autostart, error))
+        goto fail;
+
+    member = json_object_get_member (o, "completion_on_trigger");
+    if (member != NULL && !lsp_config_when (member, where, &backend->completion_on_trigger, error))
         goto fail;
 
     member = json_object_get_member (o, "environment");
@@ -665,6 +670,16 @@ lsp_backend_autostart (const lsp_config_t *config, const lsp_backend_t *backend)
 
 /* --------------------------------------------------------------------------------------------- */
 
+lsp_when_t
+lsp_backend_completion_on_trigger (const lsp_config_t *config, const lsp_backend_t *backend)
+{
+    return backend != NULL && backend->completion_on_trigger != LSP_WHEN_UNSET
+        ? backend->completion_on_trigger
+        : config->completion_on_trigger;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 char *
 lsp_find_root (const lsp_backend_t *backend, const char *path, const char *project)
 {
@@ -730,25 +745,47 @@ lsp_settings_lookup (JsonNode *settings, const char *section)
 /* --------------------------------------------------------------------------------------------- */
 
 char **
-lsp_command_expand (char *const *command, const char *build_dir)
+lsp_command_expand (char *const *command, const char *build_dir, const char *cache_dir)
 {
+    const char *const names[] = { "${build_dir}", "${cache_dir}" };
+    const char *const values[] = { build_dir, cache_dir };
     GPtrArray *out = g_ptr_array_new ();
     int i;
 
     for (i = 0; command[i] != NULL; i++)
     {
-        if (strstr (command[i], "${build_dir}") == NULL)
-            g_ptr_array_add (out, g_strdup (command[i]));
-        else if (build_dir != NULL)
-        {
-            char **parts = g_strsplit (command[i], "${build_dir}", -1);
+        char *arg = g_strdup (command[i]);
+        size_t k;
 
-            g_ptr_array_add (out, g_strjoinv (build_dir, parts));
-            g_strfreev (parts);
-        }
+        for (k = 0; arg != NULL && k < G_N_ELEMENTS (names); k++)
+            if (strstr (arg, names[k]) != NULL)
+            {
+                char **parts = g_strsplit (arg, names[k], -1);
+
+                g_free (arg);
+                // the argument goes with a value the project has not
+                arg = values[k] != NULL ? g_strjoinv (values[k], parts) : NULL;
+                g_strfreev (parts);
+            }
+        if (arg != NULL)
+            g_ptr_array_add (out, arg);
     }
     g_ptr_array_add (out, NULL);
     return (char **) g_ptr_array_free (out, FALSE);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+char *
+lsp_cache_dir (const char *backend_id, const char *root)
+{
+    char *sum = g_compute_checksum_for_string (G_CHECKSUM_SHA256, root, -1);
+    char *dir;
+
+    sum[16] = '\0';
+    dir = g_build_filename (g_get_user_cache_dir (), "bluerig", backend_id, sum, (char *) NULL);
+    g_free (sum);
+    return dir;
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -789,7 +826,7 @@ lsp_config_for_startup (lsp_config_t *config, gboolean (*started) (const char *o
 
 /* @text with its variables put in */
 static char *
-lsp_config_expand_string (const char *text, const char *command_dir)
+lsp_config_expand_string (const char *text, const char *command_dir, const char *cache_dir)
 {
     GString *out = g_string_new (NULL);
     const char *p = text;
@@ -814,6 +851,9 @@ lsp_config_expand_string (const char *text, const char *command_dir)
         else if (end - p - 2 == (long) strlen ("command_dir")
                  && strncmp (p + 2, "command_dir", strlen ("command_dir")) == 0)
             g_string_append (out, command_dir != NULL ? command_dir : "");
+        else if (end - p - 2 == (long) strlen ("cache_dir")
+                 && strncmp (p + 2, "cache_dir", strlen ("cache_dir")) == 0)
+            g_string_append (out, cache_dir != NULL ? cache_dir : "");
         else
             // no variable of ours: as it is
             g_string_append_len (out, p, end + 1 - p);
@@ -825,7 +865,7 @@ lsp_config_expand_string (const char *text, const char *command_dir)
 /* --------------------------------------------------------------------------------------------- */
 
 JsonNode *
-lsp_config_expand (JsonNode *node, const char *command_dir)
+lsp_config_expand (JsonNode *node, const char *command_dir, const char *cache_dir)
 {
     JsonNode *copy;
 
@@ -839,7 +879,7 @@ lsp_config_expand (JsonNode *node, const char *command_dir)
         for (l = names; l != NULL; l = l->next)
             json_object_set_member (
                 to, l->data,
-                lsp_config_expand (json_object_get_member (from, l->data), command_dir));
+                lsp_config_expand (json_object_get_member (from, l->data), command_dir, cache_dir));
         g_list_free (names);
         copy = json_node_new (JSON_NODE_OBJECT);
         json_node_take_object (copy, to);
@@ -852,14 +892,14 @@ lsp_config_expand (JsonNode *node, const char *command_dir)
 
         for (i = 0; i < json_array_get_length (from); i++)
             json_array_add_element (
-                to, lsp_config_expand (json_array_get_element (from, i), command_dir));
+                to, lsp_config_expand (json_array_get_element (from, i), command_dir, cache_dir));
         copy = json_node_new (JSON_NODE_ARRAY);
         json_node_take_array (copy, to);
         return copy;
     }
     if (JSON_NODE_HOLDS_VALUE (node) && json_node_get_value_type (node) == G_TYPE_STRING)
     {
-        char *text = lsp_config_expand_string (json_node_get_string (node), command_dir);
+        char *text = lsp_config_expand_string (json_node_get_string (node), command_dir, cache_dir);
 
         copy = json_node_new (JSON_NODE_VALUE);
         json_node_set_string (copy, text);

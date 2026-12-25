@@ -29,6 +29,8 @@
 
 #include <config.h>
 
+#include <string.h>
+
 #include <gmodule.h>
 
 #include "lib/global.h"
@@ -115,7 +117,12 @@ http_curl_probe (void)
         else if (http_curl.curl_global_init (HTTP_CURL_GLOBAL_DEFAULT) != HTTP_CURLE_OK)
             http_curl_error = g_strdup (_ ("libcurl cannot be initialized"));
         else
+        {
             http_curl_info = info;
+            // an older libcurl has none
+            (void) HTTP_CURL_FUNCTION (curl_ws_recv);
+            (void) HTTP_CURL_FUNCTION (curl_ws_send);
+        }
     }
 
     if (http_curl_error != NULL)
@@ -152,6 +159,23 @@ const http_curl_version_t *
 http_curl_version (void)
 {
     return http_curl_info;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+gboolean
+http_curl_websockets (void)
+{
+    const char *const *p;
+
+    // before 8.11 they were an experiment, with other rules
+    if (http_curl_info == NULL || http_curl_info->version_num < HTTP_CURL_WS_VERSION
+        || http_curl.curl_ws_recv == NULL || http_curl.curl_ws_send == NULL)
+        return FALSE;
+    for (p = http_curl_info->protocols; p != NULL && *p != NULL; p++)
+        if (strcmp (*p, "ws") == 0)
+            return TRUE;
+    return FALSE;
 }
 
 /* --------------------------------------------------------------------------------------------- */

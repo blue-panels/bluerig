@@ -70,6 +70,7 @@ typedef struct
     unsigned long auth;  // HTTP_CURLAUTH_*, 0 for none: libcurl answers the challenge
     char *user;
     char *password;
+    gboolean socket;  // a WebSocket, by its URL: it stays open, texts go both ways
 } http_request_t;
 
 /* A hop of a request that was redirected */
@@ -116,6 +117,8 @@ void http_jar_unref (http_jar_t *jar);
 gboolean http_token_valid (const char *name, gsize max);
 /* Whether @url is an absolute http or https URL without user info nor bytes of control */
 gboolean http_url_valid (const char *url);
+/* The same of a ws or wss URL */
+gboolean http_socket_url_valid (const char *url);
 
 http_response_t *http_response_new (http_body_kept_t *kept);
 void http_response_free (http_response_t *response);

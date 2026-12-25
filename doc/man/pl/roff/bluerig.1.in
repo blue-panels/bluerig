@@ -59,6 +59,12 @@ Otwiera klienta REST na plikach \fI\&.http\fP tego katalogu i jego podkatalogów
 pierwszego poziomu. Wymaga wtyczek REST client i HTTP.
 
 .TP
+\fI\-L katalog, \-\-graphql=katalog\fP
+Otwiera klienta GraphQL na plikach \fI\&.graphql\fP i \fI\&.gql\fP tego katalogu i jego
+podkatalogów pierwszego poziomu. Jeśli ich nie ma, zaczyna nowy plik
+\fIqueries.graphql\fP\&. Wymaga wtyczek REST client i HTTP.
+
+.TP
 \fI\-G katalog, \-\-git=katalog\fP
 Otwiera okno Git dla tego katalogu. Zamknięcie okna kończy bluerig.
 Po niej może stać jedna z poniższych opcji. Bez \fI\-\-git\fP opcja dotyczy

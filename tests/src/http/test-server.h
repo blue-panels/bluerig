@@ -16,6 +16,10 @@
  *    /slowhop/N             as /hop, each after 300 ms
  *    /loop                  302 to /loop
  *    /setcookie             200, Set-Cookie: sid=abc
+ *    /ws                    a WebSocket: a text comes back as it is, but "bye" closes it with
+ *                           1000, "deny" with 4401 "no entry", "drop" with nothing; "split" is
+ *                           answered in two frames with a ping between, "many" by 1000 texts,
+ *                           "big" by one of 100000 bytes
  */
 
 #ifndef TESTS_HTTP_TEST_SERVER_H

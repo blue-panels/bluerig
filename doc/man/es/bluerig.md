@@ -52,6 +52,12 @@ panel del depurador. Necesita los complementos Project, Build y Debugger.
 : Abrir el cliente REST con los archivos *.http* de ese directorio y de sus
 subdirectorios de primer nivel. Necesita los complementos REST client y HTTP.
 
+*-L directorio, --graphql=directorio*
+: Abrir el cliente GraphQL con los archivos *.graphql* y *.gql* de ese
+directorio y de sus subdirectorios de primer nivel. Si no hay ninguno,
+empieza uno nuevo, *queries.graphql*. Necesita los complementos REST client
+y HTTP.
+
 *-G directorio, --git=directorio*
 : Abrir la ventana Git de ese directorio. Al cerrar la ventana termina
 bluerig. Puede combinar esta opción con una de las siguientes. Si omite

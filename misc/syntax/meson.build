@@ -47,6 +47,7 @@ install_data(
   'gitcommit.syntax',
   'glsl.syntax',
   'go.syntax',
+  'graphql.syntax',
   'haskell.syntax',
   'hive.syntax',
   'html.syntax',

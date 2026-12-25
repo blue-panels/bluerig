@@ -1165,10 +1165,10 @@ lsp_client_send_requests (lsp_client_t *client)
         const char *method = json_object_get_string_member (request, "method");
         JsonNode *params = json_object_get_member (request, "params");
 
-        (void) lsp_client_send_request (client, method,
-                                        params != NULL ? lsp_config_expand (params, dir) : NULL,
-                                        LSP_CONFIG_REQUEST_TIMEOUT_MS, TRUE,
-                                        lsp_client_request_answered, g_strdup (method), g_free);
+        (void) lsp_client_send_request (
+            client, method, params != NULL ? lsp_config_expand (params, dir, NULL) : NULL,
+            LSP_CONFIG_REQUEST_TIMEOUT_MS, TRUE, lsp_client_request_answered, g_strdup (method),
+            g_free);
     }
     g_free (dir);
     free (real);
@@ -1207,9 +1207,16 @@ lsp_client_initialize_params (const lsp_client_t *client)
             "positionEncodings", utf16);
     }
     json_object_set_member (params, "capabilities", capabilities);
+    // ${cache_dir}: the directory of the cache of the server for the project, as in its command
     if (client->initialization_options != NULL)
-        json_object_set_member (params, "initializationOptions",
-                                json_node_copy (client->initialization_options));
+    {
+        char *cache_dir = lsp_cache_dir (client->backend_id, client->root);
+
+        json_object_set_member (
+            params, "initializationOptions",
+            lsp_config_expand (client->initialization_options, NULL, cache_dir));
+        g_free (cache_dir);
+    }
     json_object_set_string_member (params, "trace", "off");
     g_free (uri);
     return lsp_object_node (params);

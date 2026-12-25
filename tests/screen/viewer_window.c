@@ -239,6 +239,12 @@ START_TEST (test_service)
     call_ok ("set_title", with_id (full, "title", g_variant_new_string ("Renamed")));
     // a full window has no frame: the title is on the top row alone
     ck_shown ("Renamed");
+    // a text on the bottom of the frame; with no frame, after the title
+    call_ok ("set_footer", with_id (full, "footer", g_variant_new_string ("200  5 ms")));
+    ck_shown ("Renamed  200  5 ms");
+    call_ok ("set_footer", with_id (full, "footer", g_variant_new_string ("")));
+    ck_assert (!shown ("200  5 ms"));
+
     call_ok ("scroll_to", with_id (full, "line", g_variant_new_int64 (10)));
     ck_assert_int_eq (info (full, "top"), 10);
     ck_shown ("row-11 of");

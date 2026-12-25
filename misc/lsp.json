@@ -78,6 +78,14 @@
       ]
     },
     {
+      "id": "graphql",
+      "command": ["gqlls"],
+      "extensions": {".graphql": "graphql", ".gql": "graphql"},
+      "initialization_options": {"schema": "${cache_dir}/schema.json"},
+      "autostart": "always",
+      "completion_on_trigger": "always"
+    },
+    {
       "id": "pgls",
       "command": ["postgres-language-server", "lsp-proxy"],
       "extensions": {".sql": "sql"},

@@ -589,12 +589,14 @@ layout_project_root (WDialog *h)
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* bluerig --git and its --git-*, bluerig --query: the editor is there for git, or for the queries
-   of a file, alone; the layout of the project is neither shown nor overwritten */
+/* bluerig --git and its --git-*, bluerig --query, bluerig --graphql: the editor is there for git,
+   or for the queries of a file, alone; the layout of the project is neither shown nor overwritten
+ */
 static gboolean
 layout_set_aside (void)
 {
-    return edit_startup_option ("git") != NULL || edit_startup_option ("query") != NULL;
+    return edit_startup_option ("git") != NULL || edit_startup_option ("query") != NULL
+        || edit_startup_option ("graphql") != NULL;
 }
 
 /* --------------------------------------------------------------------------------------------- */

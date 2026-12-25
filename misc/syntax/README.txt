@@ -142,6 +142,7 @@ Names being defined
     ENTITY_NAME_LABEL              brightcyan  goto labels, label@
     ENTITY_NAME_REFERENCE          brightcyan  #123 in git messages
     ENTITY_NAME_OTHER              brightcyan  other defined names
+    ENTITY_NAME_TYPE_GRAPHQL       brightcyan  the names of types of GraphQL
     ENTITY_OTHER_ATTRIBUTE_NAME    default    attributes, field names
     ENTITY_OTHER_PSEUDO_CLASS      default    CSS :hover, :first-child
     ENTITY_OTHER_PSEUDO_ELEMENT    default    CSS ::before, ::selection
@@ -149,6 +150,7 @@ Names being defined
 Variables
     VARIABLE_LANGUAGE              yellow     this, self, super
     VARIABLE_OTHER                 default    $x, ${x}, %VAR%
+    VARIABLE_OTHER_GRAPHQL         default    $x of GraphQL
     VARIABLE_OTHER_MEMBER          default    .length, .sizeof
     VARIABLE_PARAMETER             default    command-line flags, parameters
     VARIABLE_FUNCTION              default    the name of a function called
@@ -164,6 +166,8 @@ Punctuation
 Meta (regions of a file)
     META_PREPROCESSOR              brightred  #include, #define lines, pragmas,
                                               template tags {% %}
+    META_PREPROCESSOR_GRAPHQL      brightred  the lines of the client of bluerig in
+                                              a .graphql file, # @endpoint
     META_EMBEDDED                  default    code in another language: <? ?>
     META_HEADER                    default    mail header blocks
     META_DIFF_HEADER               brightmagenta  diff file headers ---, +++

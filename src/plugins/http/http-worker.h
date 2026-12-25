@@ -21,11 +21,13 @@
 
 typedef struct http_worker_t http_worker_t;
 
-/* A request that has ended */
+/* A request that has ended; or, of a WebSocket, what came of it before that */
 typedef struct
 {
     guint64 id;
-    http_response_t *response;
+    http_response_t *response;  // NULL: it goes on
+    char *text;                 // a text that came
+    gboolean tick;              // a second of an open socket; else, with no text, it has opened
 } http_done_t;
 
 /* Requests have ended: @done holds http_done_t, which the function takes, and frees with
@@ -49,6 +51,8 @@ void http_worker_free (http_worker_t *worker);
 void http_worker_start (http_worker_t *worker, guint64 id, http_request_t *request);
 /* Cancel a request: it ends cancelled, unless it has ended before the worker sees this */
 void http_worker_cancel (http_worker_t *worker, guint64 id);
+/* Send a text by a WebSocket; one that is not open, or has ended, drops it */
+void http_worker_send (http_worker_t *worker, guint64 id, const char *text);
 
 void http_done_free (gpointer data);
 

@@ -245,6 +245,7 @@ struct mc_lua_macro
     char *menu_path;
     char *menu_label;
     int menu_position;
+    gboolean menu_separator;  // a line before the entry
     int priority;
     int action_ref;
     guint errors;
@@ -2294,6 +2295,10 @@ mc_lua_macro (lua_State *lua)
             return mc_lua_return_error (lua, "macro.menu.position_out_of_range");
         }
         macro->menu_position = (int) menu_position;
+
+        lua_getfield (lua, -1, "separator");
+        macro->menu_separator = lua_toboolean (lua, -1);
+        lua_pop (lua, 1);
     }
     lua_pop (lua, 1);
     macro->action_ref = luaL_ref (lua, LUA_REGISTRYINDEX);
@@ -5467,6 +5472,9 @@ mc_lua_runtime_enumerate_menu_actions (mc_runtime_plugin_context_t *context, con
             continue;
 
         id = g_strdup_printf ("%s:%s", macro->package->id, macro->id);
+        // told before its entry, at the same position
+        if (macro->menu_separator)
+            callback (id, macro->menu_path, "-", NULL, macro->menu_position, user_data);
         callback (id, macro->menu_path, macro->menu_label, macro->display_key, macro->menu_position,
                   user_data);
         g_free (id);

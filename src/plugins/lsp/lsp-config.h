@@ -36,6 +36,7 @@ typedef struct
     gboolean single_file;    // a file in no project is served all the same, from its directory
     gboolean enabled;        // false: the backend is there, and serves nothing
     lsp_when_t autostart;
+    lsp_when_t completion_on_trigger;  // LSP_WHEN_UNSET: that of the configuration
     JsonObject *environment;           // the variables to set, a null one taken away; NULL: none
     JsonNode *initialization_options;  // NULL: none
     JsonNode *settings;                // NULL: none
@@ -84,13 +85,16 @@ const lsp_backend_t *lsp_config_backend (const lsp_config_t *config, const char 
 /* Whether the program of @backend can be run */
 gboolean lsp_backend_runnable (const lsp_backend_t *backend);
 lsp_when_t lsp_backend_autostart (const lsp_config_t *config, const lsp_backend_t *backend);
+/* When completion comes by itself in the files of @backend (NULL: of no backend) */
+lsp_when_t lsp_backend_completion_on_trigger (const lsp_config_t *config,
+                                              const lsp_backend_t *backend);
 /* The backends for how bluerig was started, @started telling whether it was with an option: one
    with "startup" serves only then, and comes before the others */
 void lsp_config_for_startup (lsp_config_t *config,
                              gboolean (*started) (const char *option, void *data), void *data);
 /* A copy of @node, its strings with ${env:NAME} as the variable of the environment, empty when
-   it has none, and ${command_dir} as @command_dir */
-JsonNode *lsp_config_expand (JsonNode *node, const char *command_dir);
+   it has none, ${command_dir} as @command_dir and ${cache_dir} as @cache_dir */
+JsonNode *lsp_config_expand (JsonNode *node, const char *command_dir, const char *cache_dir);
 
 /* The root the server of @backend has for @path: @project when it holds the file, else the
    nearest directory with .bluerig, else with a root marker of the backend, else with .git, .hg or
@@ -98,9 +102,16 @@ JsonNode *lsp_config_expand (JsonNode *node, const char *command_dir);
 char *lsp_find_root (const lsp_backend_t *backend, const char *path, const char *project);
 
 /* The command of a server for a project: "${build_dir}" in an argument is the build directory of
-   the project; an argument with it is left out when the project has none (@build_dir NULL).
-   NULL ended, free with g_strfreev(). */
-char **lsp_command_expand (char *const *command, const char *build_dir);
+   the project, "${cache_dir}" the directory of the cache of the server for the project
+   (lsp_cache_dir ()); an argument with one is left out when the project has none (NULL).  NULL
+   ended, free with g_strfreev(). */
+char **lsp_command_expand (char *const *command, const char *build_dir, const char *cache_dir);
+
+/* The directory of the cache of the server @backend_id for the project @root: $XDG_CACHE_HOME/
+   bluerig/@backend_id/ and the first 16 hex digits of the SHA-256 of @root.  The scripts that write
+   there for the server, the configuration of graphql-lsp for one, name it the same way.  A new
+   string */
+char *lsp_cache_dir (const char *backend_id, const char *root);
 
 /* The setting @section, "a.b.c", of @settings; all of them for a NULL or empty section; NULL when
    there is none.  The node is one of @settings. */

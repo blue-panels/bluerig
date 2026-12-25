@@ -16,13 +16,15 @@ the code.
 and of its subdirectories one level down. The **REST request** item of the
 Window menu opens it from the editor.
 
+Requests of GraphQL in *.graphql* files have the [GraphQL client](graphql.md#graphql-client).
+
 **The windows of the client**
 
 The request opens where the file windows are, the collections in the column
 at the right, the response in the row of windows at the bottom, a tab each
-for Body, Headers, Trace, Tests and History. The title of the Body tab has
-the status, the time and the size. F4 on the Body tab opens the body in the
-editor, where search and highlighting work.
+for Body, Headers, Trace, Tests and History. The bottom of their frame has OK
+or FAIL (a status from 400), the status, the time and the size. F4 on the Body
+tab opens the body in the editor, where search and highlighting work.
 
 **Collections**
 

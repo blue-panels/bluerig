@@ -276,6 +276,9 @@ test_request_checks (void)
                     "'headers': <[<{'name': <'Bad Name'>, 'value': <'x'>}>]>}",
                     "no name");
     expect_invalid ("{'method': <'HEAD'>, 'url': <'http://h/'>, 'body': <'x'>}", "HEAD");
+    expect_invalid ("{'method': <'POST'>, 'url': <'ws://h/'>}", "WebSocket");
+    expect_invalid ("{'method': <'GET'>, 'url': <'wss://h/'>, 'body': <'x'>}", "WebSocket");
+    expect_invalid ("{'method': <'GET'>, 'url': <'wss://user@h/'>}", "url");
     expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'timeout_ms': <int64 0>}",
                     "timeout_ms");
     expect_invalid ("{'method': <'GET'>, 'url': <'http://h/'>, 'http_version': <'3'>}",

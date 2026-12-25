@@ -396,6 +396,34 @@ http_request_auth (http_request_t *request, GVariantDict *dict, GError **error)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* Whether @url is an absolute URL of the scheme @plain or @secure, no user info nor bytes of
+   control in it */
+static gboolean
+http_url_of (const char *url, const char *plain, const char *secure)
+{
+    const char *p, *authority;
+    gsize len;
+
+    if (g_ascii_strncasecmp (url, plain, strlen (plain)) == 0)
+        authority = url + strlen (plain);
+    else if (g_ascii_strncasecmp (url, secure, strlen (secure)) == 0)
+        authority = url + strlen (secure);
+    else
+        return FALSE;
+
+    for (p = url; *p != '\0'; p++)
+        if ((unsigned char) *p <= 0x20 || *p == 0x7f)
+            return FALSE;
+    if (p - url > HTTP_URL_MAX)
+        return FALSE;
+
+    len = strcspn (authority, "/?#");
+    // no host, or a user and maybe a password before it
+    return len != 0 && memchr (authority, '@', len) == NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static gboolean
 http_request_fill (http_request_t *request, GVariant *args, const char *const *skip, GError **error)
 {
@@ -422,8 +450,10 @@ http_request_fill (http_request_t *request, GVariant *args, const char *const *s
         || !http_token_valid (request->method, HTTP_METHOD_MAX))
         ok = http_fail (error, "method: a token of HTTP, GET or POST for one");
     else if (!g_variant_dict_lookup (&dict, "url", "s", &request->url)
-             || !http_url_valid (request->url))
-        ok = http_fail (error, "url: an absolute http or https URL, no user in it");
+             || (!http_url_valid (request->url) && !http_socket_url_valid (request->url)))
+        ok = http_fail (error, "url: an absolute http, https, ws or wss URL, no user in it");
+    else if (http_socket_url_valid (request->url) && strcmp (request->method, "GET") != 0)
+        ok = http_fail (error, "method: a WebSocket is opened by GET");
     else if (!http_request_version (request, &dict, error))
         ok = FALSE;
     else if (!http_request_redirect (request, &dict, error))
@@ -450,6 +480,10 @@ http_request_fill (http_request_t *request, GVariant *args, const char *const *s
         else if (strcmp (request->method, "HEAD") == 0)
             ok = http_fail (error, "body: HEAD has none");
     }
+
+    request->socket = ok && http_socket_url_valid (request->url);
+    if (request->socket && request->body != NULL)
+        ok = http_fail (error, "body: a WebSocket has none, texts are sent once it is open");
 
     n = request->timeout_ms;
     ok = ok && http_limit (&dict, "timeout_ms", 1, HTTP_TIMEOUT_MAX_MS, &n, error);
@@ -578,25 +612,15 @@ http_token_valid (const char *name, gsize max)
 gboolean
 http_url_valid (const char *url)
 {
-    const char *p, *authority;
-    gsize len;
+    return http_url_of (url, "http://", "https://");
+}
 
-    if (g_ascii_strncasecmp (url, "http://", 7) == 0)
-        authority = url + 7;
-    else if (g_ascii_strncasecmp (url, "https://", 8) == 0)
-        authority = url + 8;
-    else
-        return FALSE;
+/* --------------------------------------------------------------------------------------------- */
 
-    for (p = url; *p != '\0'; p++)
-        if ((unsigned char) *p <= 0x20 || *p == 0x7f)
-            return FALSE;
-    if (p - url > HTTP_URL_MAX)
-        return FALSE;
-
-    len = strcspn (authority, "/?#");
-    // no host, or a user and maybe a password before it
-    return len != 0 && memchr (authority, '@', len) == NULL;
+gboolean
+http_socket_url_valid (const char *url)
+{
+    return http_url_of (url, "ws://", "wss://");
 }
 
 /* --------------------------------------------------------------------------------------------- */

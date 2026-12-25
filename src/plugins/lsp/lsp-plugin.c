@@ -222,6 +222,10 @@ struct lsp_plugin_t
     const char *project;  // the directory of -D
     GPtrArray *servers;   // lsp_server_t
     GPtrArray *windows;   // lsp_window_t
+    // the problem said after the text of the line of the cursor: where it is, and what
+    char *said_path;
+    long said_line;  // from 1
+    char *said_text;
     guint64 next_window_id;
     long commands[LSP_CMD_COUNT];
     int marks[LSP_MARK_COUNT];
@@ -615,10 +619,16 @@ lsp_server_command (lsp_server_t *server)
         build != NULL && (build->system == BUILD_MESON || build->system == BUILD_CMAKE)
         ? build->build_dir
         : NULL;
-    char **command = lsp_command_expand (server->command, build_dir);
+    char *cache_dir = lsp_cache_dir (server->backend_id, server->root);
+    char **command;
 
+    // the cache is there for the server, the user's alone; what is written in it is not ours
+    if (g_mkdir_with_parents (cache_dir, 0700) != 0)
+        g_clear_pointer (&cache_dir, g_free);
+    command = lsp_command_expand (server->command, build_dir, cache_dir);
     lsp_client_set_command (server->client, command);
     g_strfreev (command);
+    g_free (cache_dir);
     build_info_free (build);
 }
 
@@ -690,6 +700,20 @@ static gboolean
 lsp_autostart (const lsp_plugin_t *plugin, const lsp_backend_t *backend)
 {
     return lsp_now (plugin, lsp_backend_autostart (plugin->config, backend));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Whether completion comes by itself in the window of @edit, by the backend of its server */
+static gboolean
+lsp_complete_on_trigger (lsp_plugin_t *plugin, const WEdit *edit)
+{
+    const lsp_window_t *w = lsp_window_of (plugin, edit);
+    const lsp_backend_t *backend = w != NULL && w->server != NULL
+        ? lsp_config_backend (plugin->config, w->server->backend_id)
+        : NULL;
+
+    return lsp_now (plugin, lsp_backend_completion_on_trigger (plugin->config, backend));
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1009,6 +1033,74 @@ lsp_on_state (void *owner, lsp_client_t *client)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The problem of the line of the cursor said after its text, by the note of a line; the one said
+   before goes.  @edit NULL or with no problem there: none is said */
+static void
+lsp_say_problem (lsp_plugin_t *plugin, WEdit *edit)
+{
+    const lsp_window_t *w = edit != NULL ? lsp_window_of (plugin, edit) : NULL;
+    const long line = edit != NULL ? edit->buffer.curs_line : 0;
+    JsonArray *diagnostics = NULL;
+    JsonObject *worst = NULL;
+    char *text = NULL;
+    guint i, more = 0;
+
+    if (plugin->host->set_line_note == NULL)
+        return;
+    if (w != NULL && w->server != NULL && w->path != NULL)
+        diagnostics = g_hash_table_lookup (w->server->diagnostics, w->uri);
+    for (i = 0; diagnostics != NULL && i < json_array_get_length (diagnostics); i++)
+    {
+        JsonNode *node = json_array_get_element (diagnostics, i);
+        JsonObject *d;
+        gint64 l, c;
+
+        if (!JSON_NODE_HOLDS_OBJECT (node))
+            continue;
+        d = json_node_get_object (node);
+        if (!lsp_range_start (lsp_member_object (d, "range"), &l, &c) || l != (gint64) line
+            || lsp_member_string (d, "message") == NULL)
+            continue;
+        if (worst != NULL)
+            more++;
+        // the marks are from the worst to the least
+        if (worst == NULL || lsp_mark_of (d) < lsp_mark_of (worst))
+            worst = d;
+    }
+    if (worst != NULL)
+    {
+        static const char marks[] = "EWi";
+        // a message of more lines: its first
+        char *shown = lsp_shown (lsp_member_string (worst, "message"), 500);
+
+        shown[strcspn (shown, "\n")] = '\0';
+        text = more != 0 ? g_strdup_printf ("%c: %s (+%u)", marks[lsp_mark_of (worst)], shown, more)
+                         : g_strdup_printf ("%c: %s", marks[lsp_mark_of (worst)], shown);
+        g_free (shown);
+    }
+
+    if (plugin->said_text != NULL
+        && (text == NULL || plugin->said_line != line + 1
+            || strcmp (plugin->said_path, w->path) != 0))
+        plugin->host->set_line_note (plugin->host, plugin->said_path, plugin->said_line, NULL);
+    else if (g_strcmp0 (plugin->said_text, text) == 0)
+    {
+        g_free (text);
+        return;
+    }
+    g_free (plugin->said_text);
+    g_clear_pointer (&plugin->said_path, g_free);
+    plugin->said_text = text;
+    plugin->said_line = line + 1;
+    if (text != NULL)
+    {
+        plugin->said_path = g_strdup (w->path);
+        plugin->host->set_line_note (plugin->host, w->path, line + 1, text);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static void
 lsp_on_diagnostics (void *owner, lsp_client_t *client, const char *uri, JsonArray *diagnostics)
 {
@@ -1020,6 +1112,12 @@ lsp_on_diagnostics (void *owner, lsp_client_t *client, const char *uri, JsonArra
     else
         g_hash_table_insert (server->diagnostics, g_strdup (uri), json_array_ref (diagnostics));
     lsp_marks_refresh (server->plugin, server, uri);
+    {
+        void *front = server->plugin->host->window_current (server->plugin->host);
+
+        if (front != NULL && edit_widget_is_editor (CONST_WIDGET (front)))
+            lsp_say_problem (server->plugin, EDIT (front));
+    }
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -2743,7 +2841,7 @@ lsp_complete (lsp_plugin_t *plugin, WEdit *edit, const lsp_session_t *s, JsonObj
     plugin->host->redraw (plugin->host);
     // the cursor in the parentheses of a call: its parameters, as after a "(" typed
     if (in_text > 0 && main_edit->text[in_text - 1] == '('
-        && lsp_now (plugin, plugin->config->completion_on_trigger))
+        && lsp_complete_on_trigger (plugin, edit))
         (void) lsp_signature_start (plugin, edit, FALSE);
     g_ptr_array_free (edits, TRUE);
 }
@@ -3803,6 +3901,199 @@ lsp_settings_dialog (lsp_plugin_t *plugin)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The server run again, as the user asks with Restart: stopped first when it runs */
+static void
+lsp_server_restart (lsp_server_t *server)
+{
+    server->manual_stop = FALSE;
+    server->start_failed = FALSE;
+    g_array_set_size (server->failures, 0);
+    switch (lsp_client_state (server->client))
+    {
+    case LSP_CLIENT_RUNNING:
+    case LSP_CLIENT_STOPPING:
+        server->restart_stopped = TRUE;
+        lsp_client_stop (server->client);
+        break;
+    case LSP_CLIENT_STARTING:
+        lsp_client_stop (server->client);
+        (void) lsp_server_start (server, TRUE);
+        break;
+    default:
+        (void) lsp_server_start (server, TRUE);
+        break;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* The service "lsp" */
+/* --------------------------------------------------------------------------------------------- */
+
+/* The backend and the root of the server of @path; FALSE when no server serves it */
+static gboolean
+lsp_service_root (lsp_plugin_t *plugin, GVariant *args, const lsp_backend_t **backend, char **root)
+{
+    const char *path = NULL;
+    const char *language = NULL;
+
+    *backend = NULL;
+    *root = NULL;
+    if (args == NULL || !g_variant_lookup (args, "path", "&s", &path) || plugin->config == NULL)
+        return FALSE;
+    *backend = lsp_config_backend_for (plugin->config, path, &language);
+    if (*backend == NULL)
+        return FALSE;
+    *root = lsp_find_root (*backend, path, plugin->project);
+    return *root != NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The answer of the server to a request of a script: the signal "response" */
+static void
+lsp_service_answered (lsp_client_t *client, lsp_request_status_t status, JsonNode *result,
+                      JsonObject *error, void *data)
+{
+    lsp_plugin_t *plugin = lsp_plugin;
+    const guint64 id = (guint64) GPOINTER_TO_SIZE (data);
+    GVariantDict dict;
+
+    (void) client;
+    if (plugin == NULL)
+        return;
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "id", "t", id);
+    if (status == LSP_REQUEST_OK)
+    {
+        char *json = result != NULL ? json_to_string (result, FALSE) : g_strdup ("null");
+
+        g_variant_dict_insert (&dict, "json", "s", json);
+        g_free (json);
+    }
+    else
+    {
+        const char *message = error != NULL && json_object_has_member (error, "message")
+            ? json_object_get_string_member (error, "message")
+            : NULL;
+
+        g_variant_dict_insert (&dict, "error", "s",
+                               message != NULL                     ? message
+                                   : status == LSP_REQUEST_TIMEOUT ? "the server did not answer"
+                                                                   : "the server is gone");
+    }
+    plugin->host->service_emit (plugin->host, "lsp", "response", g_variant_dict_end (&dict));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The params of a call of a script as JSON, an empty object for none */
+static JsonNode *
+lsp_service_params (GVariant *args)
+{
+    GVariant *params = args != NULL ? g_variant_lookup_value (args, "params", NULL) : NULL;
+    JsonNode *node;
+
+    if (params == NULL)
+        return lsp_object_node (json_object_new ());
+    while (g_variant_is_of_type (params, G_VARIANT_TYPE_VARIANT))
+    {
+        GVariant *inner = g_variant_get_variant (params);
+
+        g_variant_unref (params);
+        params = inner;
+    }
+    node = json_gvariant_serialize (params);
+    g_variant_unref (params);
+    return node;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/*
+ * The service "lsp", a{sv}, for the scripts:
+ *
+ *   root      path -> backend, root, cache_dir: the server of the file, the root of its project
+ *             and the directory "${cache_dir}" names in its command; empty when no server serves
+ *             the file
+ *   restart   path: the server of that file run again, when there is one; a schema of GraphQL
+ *             read anew, for one, is read by graphql-lsp only when it starts
+ *   notify    path, method, params: a notification to the server of the file, running -> sent
+ *   request   path, method, params -> id: a request to it; 0 when it cannot go.  The answer is
+ *             the signal "response", id and json, the result as JSON, or error, a message
+ */
+static GVariant *
+lsp_service_call (void *data, const char *method, GVariant *args, GError **error)
+{
+    lsp_plugin_t *plugin = (lsp_plugin_t *) data;
+    const lsp_backend_t *backend = NULL;
+    char *root = NULL;
+    GVariantDict dict;
+
+    (void) error;
+    g_variant_dict_init (&dict, NULL);
+    if (strcmp (method, "root") == 0)
+    {
+        if (lsp_service_root (plugin, args, &backend, &root))
+        {
+            char *cache_dir = lsp_cache_dir (backend->id, root);
+
+            g_variant_dict_insert (&dict, "backend", "s", backend->id);
+            g_variant_dict_insert (&dict, "root", "s", root);
+            g_variant_dict_insert (&dict, "cache_dir", "s", cache_dir);
+            g_free (cache_dir);
+        }
+        g_free (root);
+    }
+    else if (strcmp (method, "notify") == 0 || strcmp (method, "request") == 0)
+    {
+        const char *name = NULL;
+
+        if (args != NULL && g_variant_lookup (args, "method", "&s", &name)
+            && lsp_service_root (plugin, args, &backend, &root))
+        {
+            lsp_server_t *server = lsp_server_find (plugin, backend->id, root);
+
+            if (server != NULL && *method == 'n')
+                g_variant_dict_insert (
+                    &dict, "sent", "b",
+                    lsp_client_notify (server->client, name, lsp_service_params (args)));
+            else if (server != NULL)
+            {
+                static guint64 next = 0;
+                const guint64 id = ++next;
+
+                if (lsp_client_request (server->client, name, lsp_service_params (args), 0,
+                                        lsp_service_answered, GSIZE_TO_POINTER ((gsize) id), NULL)
+                    != 0)
+                    g_variant_dict_insert (&dict, "id", "t", id);
+                lsp_ticker_update (plugin);
+            }
+        }
+        if (*method == 'r' && !g_variant_dict_contains (&dict, "id"))
+            g_variant_dict_insert (&dict, "id", "t", (guint64) 0);
+        g_free (root);
+        root = NULL;
+    }
+    else if (strcmp (method, "restart") == 0)
+    {
+        if (lsp_service_root (plugin, args, &backend, &root))
+        {
+            lsp_server_t *server = lsp_server_find (plugin, backend->id, root);
+
+            if (server != NULL)
+            {
+                lsp_server_restart (server);
+                lsp_ticker_update (plugin);
+            }
+            g_variant_dict_insert (&dict, "restarted", "b", server != NULL);
+        }
+        g_free (root);
+    }
+    return g_variant_dict_end (&dict);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static gboolean
 lsp_run_command (lsp_plugin_t *plugin, lsp_cmd_t cmd, WEdit *edit)
 {
@@ -3876,24 +4167,7 @@ lsp_run_command (lsp_plugin_t *plugin, lsp_cmd_t cmd, WEdit *edit)
         lsp_client_stop (w->server->client);
         break;
     case LSP_CMD_RESTART:
-        w->server->manual_stop = FALSE;
-        w->server->start_failed = FALSE;
-        g_array_set_size (w->server->failures, 0);
-        switch (lsp_client_state (w->server->client))
-        {
-        case LSP_CLIENT_RUNNING:
-        case LSP_CLIENT_STOPPING:
-            w->server->restart_stopped = TRUE;
-            lsp_client_stop (w->server->client);
-            break;
-        case LSP_CLIENT_STARTING:
-            lsp_client_stop (w->server->client);
-            (void) lsp_server_start (w->server, TRUE);
-            break;
-        default:
-            (void) lsp_server_start (w->server, TRUE);
-            break;
-        }
+        lsp_server_restart (w->server);
         break;
     default:
         break;
@@ -4000,7 +4274,7 @@ lsp_handle_key (void *data, int key, void *edit)
         }
     }
     // as a word is typed, or after a dot: a completion, once the editor has typed the character
-    if (lsp_now (plugin, plugin->config->completion_on_trigger) && key > ' ' && key < 0x100)
+    if (key > ' ' && key < 0x100 && lsp_complete_on_trigger (plugin, EDIT (edit)))
     {
         const lsp_window_t *w = lsp_window_of (plugin, EDIT (edit));
         const char c[2] = { (char) key, '\0' };
@@ -4089,6 +4363,8 @@ lsp_handle_event (void *data, void *edit, int event_id, void *payload)
             lsp_note_hide (plugin->note);
         lsp_preview_free (plugin, plugin->preview);
         plugin->preview = NULL;
+        if (event_id == MC_EP_EVENT_CURSOR_MOVED)
+            lsp_say_problem (plugin, EDIT (edit));
         // the help of a call follows the lines of the call, in its window
         if (event_id == MC_EP_EVENT_FOCUS_OUT)
             lsp_signature_end (plugin);
@@ -4178,6 +4454,8 @@ lsp_open (mc_editor_host_t *host, void *editor_dialog)
         add_select_channel (plugin->tick_pipe[0], lsp_tick_ready, plugin);
         plugin->ticker = g_thread_new ("lsp-ticker", lsp_ticker, plugin);
     }
+    if (host->service_register != NULL)
+        (void) host->service_register (host, "lsp", lsp_service_call, plugin, NULL);
     lsp_plugin = plugin;
     return plugin;
 }
@@ -4230,8 +4508,12 @@ lsp_close (void *data)
     lsp_note_free (plugin->signature);
     if (plugin->sig_help != NULL)
         json_node_unref (plugin->sig_help);
+    if (plugin->host->service_unregister != NULL)
+        plugin->host->service_unregister (plugin->host, "lsp");
     lsp_config_free (plugin->config);
     g_free (plugin->config_errors);
+    g_free (plugin->said_path);
+    g_free (plugin->said_text);
     g_free (plugin);
     lsp_plugin = NULL;
 }

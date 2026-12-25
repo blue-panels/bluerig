@@ -83,9 +83,10 @@ through them.
 **Problems**
 
 The lines with problems are marked at the left: *E* an error, *W* a warning,
-*i* a note. Problems... in the LSP menu opens the list of the messages of
-all servers. When the current file has messages, the first of them is
-selected. Enter goes to the selected message.
+*i* a note. With the cursor on such a line the message is seen after its text.
+Problems... in the LSP menu opens the list of the messages of all servers. When
+the current file has messages, the first of them is selected. Enter goes to the
+selected message.
 
 **LSP menu**
 
@@ -134,7 +135,7 @@ settings dialog writes it.
 | autostart | ide (the default, only with -D and -Q), always or never |
 | completion_on_trigger | Completion by itself as you type a word and after the sequences of the server: ide (the default), always or never |
 | completion_on_arguments | Completion list after ( and ,: never (the default), ide or always |
-| command | Program and arguments; ${build_dir} is the build directory of the project |
+| command | Program and arguments; ${build_dir} is the build directory of the project, ${cache_dir} the cache directory of the server for the project |
 | extensions | Ends of file names and their language |
 | root_markers | Files that mark the root of the project |
 | single_file | Serve files out of a project; true by default |
@@ -147,14 +148,27 @@ settings dialog writes it.
 | words | More words for the completion list |
 | ascii_text | sql: replace non-ASCII characters with an underscore |
 
+*autostart* and *completion_on_trigger* in a server replace the common
+values for its files.
+
+*${cache_dir}* is *~/.cache/bluerig/id/* and the first 16 hex digits of the
+SHA-256 of the root of the project. It is made when the server starts,
+readable by the user alone.
+
 *ascii_text* is for a server that loses its place after non-ASCII
 characters, such as *postgres-language-server* 0.28.
 
 In *requests*
 *${env:NAME}* is an environment variable, *${command_dir}* the directory of
-the server program.
+the server program. In *initialization_options* *${cache_dir}* works too.
 
 The *mongolsp* server completes MongoDB queries in *bluerig -Q*. It is the
 server of the MongoDB extension for VS Code
 (<https://github.com/blue-panels/mongolsp>) and must be in PATH; it gets the
 connection string from *MC_MONGO_URI*.
+
+The *gqlls* server (<https://github.com/blue-panels/gqlls>) checks and
+completes the queries of *.graphql* and *.gql* files by the schema the REST
+client read (GraphQL > Update schema...); it starts by itself and reads the
+schema again without a restart. It is one program with no node, and must be in
+PATH.

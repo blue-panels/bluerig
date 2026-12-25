@@ -36,8 +36,34 @@
  *
  *  The service "rest-ui", a{sv}:
  *
- *    open          make the windows, or show them; the script hears "open" with the directory
- *    set_tree      rows, a list of { id, parent, label, method }; title
+ *    open          make the windows, or show them; the script hears "open" with the directory.
+ *                  dir: the directory of the collections, else that of bluerig -R or the
+ *                  current one; request false: the collections and the response without the
+ *                  window of the request, for a file of GraphQL edited in the editor.
+ *                  -> graphql: the editor was started by bluerig -L
+ *    redraw        the screen drawn now, not at the next key: what a script has changed from a
+ *                  signal is seen
+ *    mark_lines    path, first, last: the lines of the operation of GraphQL of the cursor marked in
+ *                  the gutter of the file, those marked before not; first 0: none, but the
+ *                  gutter is there
+ *    select_row    id: the cursor of the collections on that row, marked as the one shown
+ *    set_schema    rows, a list of { id, parent, label, info, kind, icon, deprecated }; title:
+ *                  the tree Schema of a server of GraphQL; what is open stays open
+ *    schema_type   id: the cursor of the tree Schema on that type, its fields shown; jump: asked
+ *                  by the user, from a field of that type too
+ *    schema_unmark no field of the tree Schema marked any more
+ *    show_schema   the window Schema in the column at the right, under the collections, in front
+ *    variables     operation, text: the window of the variables of an operation of GraphQL, in
+ *                  the row at the bottom; its text, when it is another.  show: made when it is
+ *                  not there, else nothing is; front: in front, with the focus
+ *    variables_offer  items, a list of { label, insert, detail, ask }: what may be written at
+ *                  the cursor of the window of the variables, as a list there; one with ask is
+ *                  not put in, the script hears "variables_ask" with it
+ *    variables_complete  as Ctrl-Space in the window of the variables
+ *    set_tree      rows, a list of { id, parent, label, method, in_file, open }; title.  A row
+ *                  open is opened, whether it was before or not.  A row in_file
+ *                  is of a file the editor edits, a definition of GraphQL: Enter on it is "file",
+ *                  the window of the request stays where it is
  *    set_request   the request, as rest_window_set_request () takes it; params, headers and form
  *                  lists of { on, name, value }; unsaved: its file has it otherwise
  *    leave         -> answer: another request is about to be shown.  "clean", nothing to save; else
@@ -45,17 +71,21 @@
  *    modified      -> modified: whether the request has changes not in its file
  *    get_request   -> the request of the window, its pairs a(bss)
  *    set_body      window, name, text: the window of the viewer of the body of the response,
- *                  and the body; F4 there opens the text in a file of that name in the editor
+ *                  and the body; F4 there opens the text in a file of that name in the editor.
+ *                  events: the same for the window of a subscription, beside that of the body;
+ *                  F5 there is "disconnect", F8 "clear_events"
  *    busy          busy: a request sent, its response not come yet (TRUE), or come (FALSE); Send
  *                  is blocked meanwhile and a wheel turns on the frame of the request
  *    focused       -> focused: whether a window of the client has the focus
  *    copy          text: into the clipboard
  *    clipboard     -> text of the clipboard, empty when it is none or not UTF-8
- *    show_file     path, line: a line of a file in its window
+ *    show_file     path, line, column: a line of a file in its window, the cursor on the column
+ *                  (bytes into the line, from 1) when it is given
  *
- *  Signal "event", what and the rest by what: open (dir), close, send (request), save
- *  (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command of curl
- *  pasted in the URL).
+ *  Signal "event", what and the rest by what: open (dir), close, send (request),
+ *  save (request), env, tree (id), new (id), delete (id), file (id), curl (text: a command
+ *  of curl pasted in the URL), graphql_window (id: collections, variables or schema, chosen
+ *  in the menu Window and not open).
  *
  *  F4 in a field of several lines of the request puts its text in a file of a directory of its
  *  own and opens that file in the editor: the field is read only while the file is open, and
@@ -84,9 +114,11 @@
 #include "lib/mctree/mctree-view.h"
 
 #include "src/editor/editwidget.h"
+#include "src/editor/editdock.h"
 #include "src/editor/edittree.h"
 
 #include "rest-window.h"
+#include "rest-vars.h"
 
 /*** global variables ****************************************************************************/
 
@@ -104,7 +136,18 @@ typedef struct
 {
     char *id;
     char *method;
+    gboolean in_file;  // a definition of GraphQL, edited in its file
 } rest_node_t;
+
+/* A row of the tree Schema: what it is, and whether it is deprecated */
+typedef struct
+{
+    char *id;
+    char *kind;  // group, root, type, field, input, value, member, directive
+    char *icon;  // the name of its mark in the skin; NULL for none
+    gboolean deprecated;
+    gboolean marked;  // a field, by Space: Enter, F2 and F3 take those marked
+} rest_schema_node_t;
 
 /* A field in the editor: its file, the field */
 typedef struct
@@ -114,6 +157,14 @@ typedef struct
     gboolean attached;
 } rest_edit_t;
 
+/* A text F4 opens in the editor from its window of the viewer */
+typedef struct
+{
+    const void *window;  // compared, never used
+    char *name;
+    char *text;
+} rest_text_t;
+
 typedef struct
 {
     mc_editor_host_t *host;
@@ -121,14 +172,12 @@ typedef struct
     edit_tree_t *tree;
     mctree_model_t *model;  // of the collections, the plugin's
     char *tree_title;
-    GVariant *pending;  // a request given before the window is there
-    char *tmp_dir;      // of the files of the fields in the editor, made the first time
-    GPtrArray *edits;   // rest_edit_t
-    // the body of the response, F4 in its window of the viewer; compared, never used
-    const void *body_window;
-    char *body_name;
-    char *body_text;
-    guint body_seq;  // of the response of body_text: its file in the editor is its own
+    GVariant *pending;   // a request given before the window is there
+    char *tmp_dir;       // of the files of the fields in the editor, made the first time
+    GPtrArray *edits;    // rest_edit_t
+    rest_text_t body;    // of the response
+    rest_text_t events;  // of a subscription of GraphQL
+    guint body_seq;      // of the last text given: its file in the editor is its own
     guint edit_seq;
     // the wheel of a request that goes: a thread writes a tick to a pipe the loop of the editor
     // reads
@@ -136,12 +185,30 @@ typedef struct
     gint ticker_stop;
     int tick_pipe[2];
     char *shown_id;  // of the request in the window of the request: the cursor of the tree on it
+    edit_tree_t *schema_tree;      // the window Schema; NULL when it is not open
+    rest_vars_t *vars;             // the window of the variables; NULL when it is not open
+    mctree_model_t *schema_model;  // its rows, kept when it is closed
+    char *schema_title;
+    gboolean graphql_kinds;        // the windows of GraphQL are in the menu Window
+    mctree_node_t *schema_opened;  // the type opened for the cursor of the file, closed after it
+    char *dir;                     // of the collections, given by open; NULL: that of bluerig -R
+    int op_mark;      // the kind of mark of the lines of an operation of GraphQL; -1: none
+    char *marked;     // the file with those marks
+    gboolean gutter;  // asked for, for the marks to come
 } rest_t;
+
+/* The mark of the lines of the operation of GraphQL of the cursor: a bar in the gutter, U+2503 in
+   a terminal of UTF-8 */
+static const mc_ep_marker_kind_t rest_op_mark = {
+    "rest.operation", "operation-char", "\xe2\x94\x83", "|", "operation", NULL, NULL, 1,
+    "brightblue"
+};
 
 /*** forward declarations (file scope functions) *************************************************/
 
 const mc_editor_plugin_t *mc_editor_plugin_register (void);
 static void rest_tree_follow (rest_t *r);
+static void rest_open (rest_t *r);
 
 /*** file scope variables ************************************************************************/
 
@@ -387,8 +454,15 @@ rest_method_color (const char *method)
 
     if (method == NULL)
         return EDITOR_NORMAL_COLOR;
-    if (strcmp (method, "GET") == 0)
+    // the operations and the fragments of GraphQL, by their first letters
+    if (strcmp (method, "GET") == 0 || strcmp (method, "Q") == 0)
         fg = "brightgreen";
+    else if (strcmp (method, "M") == 0)
+        fg = "yellow";
+    else if (strcmp (method, "S") == 0)
+        fg = "brightmagenta";
+    else if (strcmp (method, "F") == 0)
+        fg = "lightgray";
     else if (strcmp (method, "POST") == 0)
         fg = "yellow";
     else if (strcmp (method, "PUT") == 0)
@@ -707,12 +781,36 @@ rest_tree_activate (edit_tree_t *tree, mctree_node_t *node)
     rest_t *r = (rest_t *) tree->data;
     const rest_node_t *n = (const rest_node_t *) node->data;
 
-    if (n == NULL || n->method == NULL)
+    if (n == NULL || (n->method == NULL && !n->in_file))
         return FALSE;  // a file or a folder opens and closes
+    if (n->in_file)
+    {
+        rest_emit (r, "file", n->id, NULL);
+        return TRUE;
+    }
+    // the collections without the window of the request, opened for a file of GraphQL: the
+    // window comes, then the request chosen goes into it
+    if (r->request == NULL)
+        rest_open (r);
     rest_emit (r, "tree", n->id, NULL);
     if (r->request != NULL)
         r->host->window_show (r->host, r->request);
     return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Whether the cursor of the collections is on a file of GraphQL or on what is in it */
+static gboolean
+rest_tree_is_graphql (const rest_t *r)
+{
+    const mctree_node_t *node = mctree_view_current_node (r->tree->view);
+
+    // the row of the file: under the root, which is not seen
+    while (node != NULL && node->parent != NULL && node->parent->parent != NULL)
+        node = node->parent;
+    return node != NULL && node->key != NULL
+        && (g_str_has_suffix (node->key, ".graphql") || g_str_has_suffix (node->key, ".gql"));
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -726,7 +824,10 @@ rest_tree_key (edit_tree_t *tree, mctree_node_t *node, int key)
     switch (key)
     {
     case KEY_F (1):
-        rest_help ();
+        if (rest_tree_is_graphql (r))
+            rest_graphql_help ();
+        else
+            rest_help ();
         return TRUE;
     case KEY_F (3):
     case KEY_IC:
@@ -738,6 +839,9 @@ rest_tree_key (edit_tree_t *tree, mctree_node_t *node, int key)
         return TRUE;
     case KEY_F (6):
         rest_emit (r, "env", NULL, NULL);
+        return TRUE;
+    case KEY_F (7):
+        rest_emit (r, "new_collection", NULL, NULL);
         return TRUE;
     case KEY_F (8):
     case KEY_DC:
@@ -758,6 +862,7 @@ rest_tree_buttonbar (edit_tree_t *tree, WButtonBar *bb)
     buttonbar_set_label (bb, 3, _ ("New"), NULL, NULL);
     buttonbar_set_label (bb, 4, _ ("Edit"), NULL, NULL);
     buttonbar_set_label (bb, 6, _ ("Env"), NULL, NULL);
+    buttonbar_set_label (bb, 7, _ ("NewCol"), NULL, NULL);
     buttonbar_set_label (bb, 8, _ ("Delete"), NULL, NULL);
 }
 
@@ -801,29 +906,55 @@ static const edit_tree_ops_t rest_tree_ops = {
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The directory of bluerig -L, NULL without it */
+static const char *
+rest_graphql_dir (const rest_t *r)
+{
+    return r->host->startup_option != NULL ? r->host->startup_option (r->host, "graphql") : NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Whether @dir is in the directory of bluerig -L, or is it */
+static gboolean
+rest_in_graphql_dir (const rest_t *r, const char *dir)
+{
+    const char *top = rest_graphql_dir (r);
+    const size_t len = top != NULL ? strlen (top) : 0;
+
+    return top != NULL && strncmp (dir, top, len) == 0
+        && (dir[len] == '\0' || dir[len] == '/' || (len != 0 && top[len - 1] == '/'));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 /* The directory of the requests: that of bluerig -R, else the current one */
 static char *
 rest_dir (const rest_t *r)
 {
-    const char *dir =
-        r->host->startup_option != NULL ? r->host->startup_option (r->host, "rest") : NULL;
+    const char *dir = r->dir;
+
+    if (dir == NULL && r->host->startup_option != NULL)
+        dir = r->host->startup_option (r->host, "rest");
 
     return dir != NULL ? g_strdup (dir) : g_get_current_dir ();
 }
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* The windows, made the first time: the request where the files are, the collections at the
-   right; the script told */
+/* The windows, made the first time: the request where the files are (@with_request), the
+   collections at the right; the script told */
 static void
-rest_open (rest_t *r)
+rest_open_windows (rest_t *r, gboolean with_request)
 {
     mc_editor_host_t *host = r->host;
     gboolean made = FALSE;
     WRect area;
+    // without the window of the request the file stays in front, with the focus
+    void *front = with_request || host->window_current == NULL ? NULL : host->window_current (host);
 
     host->window_area (host, &area);
-    if (r->request == NULL)
+    if (r->request == NULL && with_request)
     {
         r->request = rest_window_new (&area);
         r->request->event = rest_request_event;
@@ -852,10 +983,16 @@ rest_open (rest_t *r)
         host->window_add (host, r->tree);
         host->window_dock_right (host, r->tree,
                                  CLAMP (area.cols * REST_TREE_SIZE / 100, 24, area.cols / 2));
+        // the collections alone are made: the script is told as for the window of the request
+        if (r->request == NULL)
+            made = TRUE;
     }
-    host->window_show (host, r->request);
+    if (front != NULL)
+        host->window_show (host, front);
+    else if (r->request != NULL)
+        host->window_show (host, r->request);
     // the URL first, once the window is on the screen and its group can give the focus
-    if (made)
+    if (made && r->request != NULL && with_request)
         widget_select (WIDGET (r->request->url));
     if (made)
     {
@@ -868,6 +1005,14 @@ rest_open (rest_t *r)
         host->service_emit (host, REST_SERVICE, "event", g_variant_dict_end (&dict));
         g_free (dir);
     }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_open (rest_t *r)
+{
+    rest_open_windows (r, TRUE);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -887,6 +1032,10 @@ rest_close (rest_t *r)
     rest_emit (r, "close", NULL, NULL);
     if (r->tree != NULL)
         (void) host->window_close (host, r->tree);
+    if (r->schema_tree != NULL)
+        (void) host->window_close (host, r->schema_tree);
+    if (r->vars != NULL)
+        (void) host->window_close (host, r->vars);
     if (r->request != NULL)
         (void) host->window_close (host, r->request);
 }
@@ -940,6 +1089,84 @@ static const mc_ep_window_kind_t rest_request_kind = {
 };
 
 /* --------------------------------------------------------------------------------------------- */
+/* The windows of GraphQL in the menu Window, from the first file of it on: the script opens them,
+   it knows the file */
+static mc_ep_window_state_t
+rest_window_state (const rest_t *r, const void *window)
+{
+    if (window == NULL)
+        return MC_EP_WINDOW_CLOSED;
+    return r->host->window_current (r->host) == window ? MC_EP_WINDOW_FOCUSED : MC_EP_WINDOW_OPEN;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The windows by the name the script has for them */
+static void *
+rest_window_of (const rest_t *r, const char *name)
+{
+    if (strcmp (name, "collections") == 0)
+        return r->tree;
+    return strcmp (name, "variables") == 0 ? (void *) r->vars : (void *) r->schema_tree;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_window_show (rest_t *r, const char *name)
+{
+    if (rest_window_of (r, name) == NULL)
+        rest_emit (r, "graphql_window", name, NULL);
+    // it has not come: told why, or the schema is asked for first
+    if (rest_window_of (r, name) != NULL)
+        r->host->window_show (r->host, rest_window_of (r, name));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+#define REST_WINDOW_KIND(id, name_, label_)                                                        \
+    static mc_ep_window_state_t rest_##id##_state (void *data)                                     \
+    {                                                                                              \
+        return rest_window_state ((rest_t *) data, rest_window_of ((rest_t *) data, name_));       \
+    }                                                                                              \
+    static void rest_##id##_show (void *data) { rest_window_show ((rest_t *) data, name_); }       \
+    static void rest_##id##_close (void *data)                                                     \
+    {                                                                                              \
+        rest_t *r = (rest_t *) data;                                                               \
+                                                                                                   \
+        (void) r->host->window_close (r->host, rest_window_of (r, name_));                         \
+    }                                                                                              \
+    static void *rest_##id##_window (void *data)                                                   \
+    {                                                                                              \
+        return rest_window_of ((rest_t *) data, name_);                                            \
+    }                                                                                              \
+    static const mc_ep_window_kind_t rest_##id##_kind = {                                          \
+        .name = "rest." name_,                                                                     \
+        .label = label_,                                                                           \
+        .state = rest_##id##_state,                                                                \
+        .show = rest_##id##_show,                                                                  \
+        .close = rest_##id##_close,                                                                \
+        .window = rest_##id##_window,                                                              \
+    };
+
+REST_WINDOW_KIND (collections, "collections", N_ ("C&ollections"))
+REST_WINDOW_KIND (variables, "variables", N_ ("Var&iables"))
+REST_WINDOW_KIND (schema, "schema", N_ ("Sche&ma"))
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_graphql_kinds (rest_t *r)
+{
+    if (r->graphql_kinds)
+        return;
+    r->graphql_kinds = TRUE;
+    r->host->window_kind (r->host, &rest_collections_kind, r);
+    r->host->window_kind (r->host, &rest_variables_kind, r);
+    r->host->window_kind (r->host, &rest_schema_kind, r);
+}
+
+/* --------------------------------------------------------------------------------------------- */
 /* The service */
 /* --------------------------------------------------------------------------------------------- */
 
@@ -964,6 +1191,662 @@ rest_tree_follow (rest_t *r)
     }
     if (widget_get_state (WIDGET (r->tree), WST_VISIBLE))
         widget_draw (WIDGET (r->tree));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+/* The tree Schema */
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_node_free (gpointer data)
+{
+    rest_schema_node_t *n = (rest_schema_node_t *) data;
+
+    g_free (n->id);
+    g_free (n->kind);
+    g_free (n->icon);
+    g_free (n);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The mark of a row by the section [graphql] of the skin, as the tree of the databases has those of
+   [query]: "call-char", and its color "call"; empty when the skin has none */
+static char *
+rest_schema_glyph (const rest_schema_node_t *n)
+{
+    char *key, *glyph;
+
+    if (n == NULL || n->icon == NULL)
+        return g_strdup ("");
+    key = g_strconcat (n->icon, "-char", (char *) NULL);
+    glyph = mc_skin_get ("graphql", key, "");
+    g_free (key);
+    return glyph;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* A field marked has a star in place of its mark */
+static void
+rest_schema_icon (edit_tree_t *tree, const mctree_node_t *node, GString *icon, int *color)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+    char *glyph, *fg;
+
+    (void) tree;
+    if (n == NULL)
+        return;
+    if (n->marked)
+    {
+        g_string_append_c (icon, '*');
+        *color = mc_skin_color_on ("editor", "_default_", "yellow");
+        return;
+    }
+    glyph = rest_schema_glyph (n);
+    g_string_append (icon, glyph);
+    g_free (glyph);
+    fg = n->icon != NULL ? mc_skin_get ("graphql", n->icon, "") : NULL;
+    if (fg != NULL && *fg != '\0')
+        *color = mc_skin_color_on ("editor", "_default_", fg);
+    g_free (fg);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* With no mark in the skin, a field with arguments tells of them after its name */
+static void
+rest_schema_row (edit_tree_t *tree, const mctree_node_t *node, GString *name, GString *info)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    (void) tree;
+    g_string_append (name, node->key != NULL ? node->key : "");
+    if (node->value != NULL)
+        g_string_append (info, node->value);
+    if (n != NULL && g_strcmp0 (n->icon, "call") == 0)
+    {
+        char *glyph = rest_schema_glyph (n);
+
+        if (*glyph == '\0')
+            g_string_append (name, "()");
+        g_free (glyph);
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The fields marked not marked any more, but those of @type; NULL: none stays */
+static void
+rest_schema_unmark (rest_t *r, const mctree_node_t *type)
+{
+    guint i;
+
+    if (r->schema_model == NULL)
+        return;
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && (type == NULL || node->parent != type))
+            ((rest_schema_node_t *) node->data)->marked = FALSE;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Tell the script of a key on the row @id, with the fields marked, in their order */
+static void
+rest_schema_emit (rest_t *r, const char *what, const char *id)
+{
+    GVariantDict dict;
+    GVariantBuilder marked;
+    guint i;
+
+    g_variant_builder_init (&marked, G_VARIANT_TYPE_STRING_ARRAY);
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+        const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+        if (n != NULL && n->marked)
+            g_variant_builder_add (&marked, "s", n->id);
+    }
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "what", "s", what);
+    g_variant_dict_insert (&dict, "id", "s", id);
+    g_variant_dict_insert_value (&dict, "marked", g_variant_builder_end (&marked));
+    r->host->service_emit (r->host, REST_SERVICE, "event", g_variant_dict_end (&dict));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static gboolean
+rest_schema_any_marked (const rest_t *r)
+{
+    guint i;
+
+    for (i = 0; i < r->schema_model->nodes->len; i++)
+    {
+        const mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && ((const rest_schema_node_t *) node->data)->marked)
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The cursor of the tree on the type @id, that of the selection the cursor of the file is in, and
+   its fields shown; on a field of it already, it stays.  The type opened before for the same is
+   closed */
+static void
+rest_schema_follow (rest_t *r, const char *id, gboolean jump)
+{
+    mctree_node_t *type = NULL;
+    const mctree_node_t *n;
+    guint i;
+
+    if (r->schema_tree == NULL || r->schema_model == NULL)
+        return;
+    for (i = 0; i < r->schema_model->nodes->len && type == NULL; i++)
+    {
+        mctree_node_t *node = g_ptr_array_index (r->schema_model->nodes, i);
+
+        if (node->data != NULL && strcmp (((const rest_schema_node_t *) node->data)->id, id) == 0)
+            type = node;
+    }
+    if (type == NULL)
+        return;
+    for (n = edit_tree_current (r->schema_tree); n != NULL && !jump; n = n->parent)
+        if (n == type)
+            return;
+    // gone there by the user: what is open stays, to go back to
+    if (jump)
+        r->schema_opened = NULL;
+    if (r->schema_opened != NULL && r->schema_opened != type)
+    {
+        r->schema_opened->expanded = FALSE;
+        r->schema_opened = NULL;
+    }
+    if (!type->expanded)
+    {
+        type->expanded = TRUE;
+        if (!jump)
+            r->schema_opened = type;
+    }
+    mctree_view_goto_node (r->schema_tree->view, type);
+    // the type at the top, its fields under it
+    r->schema_tree->view->top =
+        CLAMP ((int) mctree_view_row_count (r->schema_tree->view) - r->schema_tree->view->page_rows,
+               0, r->schema_tree->view->cursor);
+    if (widget_get_state (WIDGET (r->schema_tree), WST_VISIBLE))
+        widget_draw (WIDGET (r->schema_tree));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The names of the types and of the root types stand out, the deprecated are gray; the type of a
+   field, at the right, in the color of types */
+static void
+rest_schema_colors (edit_tree_t *tree, const mctree_node_t *node, int *name, int *info)
+{
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    (void) tree;
+    if (n == NULL)
+        return;
+    if (n->deprecated)
+        *name = mc_skin_color_on ("editor", "_default_", "gray");
+    else if (strcmp (n->kind, "root") == 0 || strcmp (n->kind, "group") == 0)
+        *name = mc_skin_color_on ("editor", "_default_", "white");
+    if (strcmp (n->kind, "link") == 0)
+        *name = mc_skin_color_on ("editor", "_default_", "brightcyan");
+    if (strcmp (n->kind, "field") == 0 || strcmp (n->kind, "input") == 0
+        || strcmp (n->kind, "arg") == 0)
+        *info = mc_skin_color_on ("editor", "_default_", "brightcyan");
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* Enter with fields marked: the script puts those into the query; else on a field, that field; on
+   a type, its fields; on another row, it opens and closes, as the arrows do */
+static gboolean
+rest_schema_activate (edit_tree_t *tree, mctree_node_t *node)
+{
+    rest_t *r = (rest_t *) tree->data;
+    const rest_schema_node_t *n = (const rest_schema_node_t *) node->data;
+
+    if (n == NULL)
+        return FALSE;
+    if (rest_schema_any_marked (r))
+        rest_schema_emit (r, "schema_type", n->id);
+    else if (strcmp (n->kind, "field") == 0)
+        rest_emit (r, "schema_insert", n->id, NULL);
+    else if (strcmp (n->kind, "type") == 0 || strcmp (n->kind, "root") == 0)
+        rest_schema_emit (r, "schema_type", n->id);
+    else if (strcmp (n->kind, "arg") == 0 || strcmp (n->kind, "link") == 0)
+        rest_emit (r, "schema_goto", n->id, NULL);
+    else
+        return FALSE;
+    return TRUE;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static gboolean
+rest_schema_key (edit_tree_t *tree, mctree_node_t *node, int key)
+{
+    rest_t *r = (rest_t *) tree->data;
+    const rest_schema_node_t *n = node != NULL ? (const rest_schema_node_t *) node->data : NULL;
+
+    switch (key)
+    {
+    case KEY_F (1):
+        rest_graphql_help ();
+        return TRUE;
+    case KEY_F (2):
+        if (n != NULL)
+            rest_schema_emit (r, "schema_fragment", n->id);
+        return TRUE;
+    case KEY_F (3):
+        if (n != NULL)
+            rest_schema_emit (r, "schema_query", n->id);
+        return TRUE;
+    case ' ':
+    case KEY_IC:
+        // a field marked or not, the cursor down; those marked are of one type
+        if (n == NULL)
+            return TRUE;
+        if (strcmp (n->kind, "arg") == 0)
+        {
+            const char *dot = strrchr (n->id, '.');
+
+            message (D_NORMAL, _ ("Schema"),
+                     _ ("%s is an argument, not a field.\n"
+                        "The fields to mark are in the type the field gives:\n"
+                        "Enter on the row with the arrow goes there."),
+                     dot != NULL ? dot + 1 : node->key);
+            return TRUE;
+        }
+        // its fields are what is to be marked
+        if (strcmp (n->kind, "link") == 0)
+        {
+            rest_emit (r, "schema_goto", n->id, NULL);
+            return TRUE;
+        }
+        if (strcmp (n->kind, "field") != 0)
+            return TRUE;
+        rest_schema_unmark (r, node->parent);
+        ((rest_schema_node_t *) node->data)->marked = !n->marked;
+        mctree_view_move (tree->view, 1);
+        widget_draw (WIDGET (tree));
+        return TRUE;
+    case KEY_F (4):
+        if (n != NULL)
+            rest_emit (r, "schema_sdl", n->id, NULL);
+        return TRUE;
+    case KEY_F (5):
+        rest_emit (r, "schema_refresh", NULL, NULL);
+        return TRUE;
+    case KEY_F (7):
+    {
+        char *text = input_dialog (_ ("Find"), _ ("The name of a type or a field:"), "rest-schema",
+                                   "", INPUT_COMPLETE_NONE);
+
+        if (text != NULL && *text != '\0' && !mctree_view_search_model (tree->view, text))
+            message (D_NORMAL, _ ("Find"), _ ("No %s in the schema"), text);
+        g_free (text);
+        widget_draw (WIDGET (tree));
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_buttonbar (edit_tree_t *tree, WButtonBar *bb)
+{
+    (void) tree;
+    buttonbar_set_label (bb, 2, _ ("Fragment"), NULL, NULL);
+    buttonbar_set_label (bb, 3, _ ("Query"), NULL, NULL);
+    buttonbar_set_label (bb, 4, _ ("SDL"), NULL, NULL);
+    buttonbar_set_label (bb, 5, _ ("Refresh"), NULL, NULL);
+    buttonbar_set_label (bb, 7, _ ("Find"), NULL, NULL);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_schema_closed (edit_tree_t *tree)
+{
+    rest_t *r = (rest_t *) tree->data;
+
+    r->schema_tree = NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static const edit_tree_ops_t rest_schema_ops = {
+    .row = rest_schema_row,
+    .icon = rest_schema_icon,
+    .colors = rest_schema_colors,
+    .activate = rest_schema_activate,
+    .key = rest_schema_key,
+    .buttonbar = rest_schema_buttonbar,
+    .closed = rest_schema_closed,
+};
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_set_schema (rest_t *r, GVariant *args)
+{
+    GVariant *rows = g_variant_lookup_value (args, "rows", NULL);
+    GHashTable *by_id = g_hash_table_new (g_str_hash, g_str_equal);
+    GHashTable *open = NULL;
+    char *title = rest_dup_string (args, "title");
+    guint i;
+
+    // what was open stays open; the roots are open the first time
+    if (r->schema_model != NULL)
+    {
+        open = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
+        for (i = 0; i < r->schema_model->nodes->len; i++)
+        {
+            const mctree_node_t *n = g_ptr_array_index (r->schema_model->nodes, i);
+
+            if (n->expanded && n->data != NULL)
+                g_hash_table_add (open, g_strdup (((const rest_schema_node_t *) n->data)->id));
+        }
+    }
+    if (r->schema_tree != NULL)
+        mctree_view_set_model (r->schema_tree->view, NULL);
+    if (r->schema_model != NULL)
+        mctree_model_free (r->schema_model);
+    r->schema_opened = NULL;
+    r->schema_model = mctree_model_new (G_MAXSIZE);
+    (void) mctree_model_add_node (r->schema_model, NULL, MCTREE_NODE_ROOT, "", NULL);
+    r->schema_model->root->expanded = TRUE;
+
+    if (rows != NULL && g_variant_is_container (rows)
+        && !g_variant_is_of_type (rows, G_VARIANT_TYPE_VARDICT))
+    {
+        GVariantIter iter;
+        GVariant *item;
+
+        g_variant_iter_init (&iter, rows);
+        while ((item = g_variant_iter_next_value (&iter)) != NULL)
+        {
+            GVariant *d = rest_unbox (item);
+
+            if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
+            {
+                char *id = rest_dup_string (d, "id");
+                char *parent = rest_dup_string (d, "parent");
+                char *label = rest_dup_string (d, "label");
+                char *info = rest_dup_string (d, "info");
+                char *kind = rest_dup_string (d, "kind");
+                gboolean deprecated = FALSE;
+
+                (void) g_variant_lookup (d, "deprecated", "b", &deprecated);
+                if (id != NULL && label != NULL)
+                {
+                    mctree_node_t *p = parent != NULL && *parent != '\0'
+                        ? g_hash_table_lookup (by_id, parent)
+                        : NULL;
+                    mctree_node_t *node = mctree_model_add_node (
+                        r->schema_model, p != NULL ? p : r->schema_model->root, MCTREE_NODE_OBJECT,
+                        label, info != NULL && *info != '\0' ? info : NULL);
+                    rest_schema_node_t *n = g_new0 (rest_schema_node_t, 1);
+
+                    n->id = g_strdup (id);
+                    n->kind = g_strdup (kind != NULL ? kind : "");
+                    n->icon = rest_dup_string (d, "icon");
+                    n->deprecated = deprecated;
+                    mctree_node_set_data (node, n, rest_schema_node_free);
+                    node->expanded = open != NULL ? g_hash_table_contains (open, id)
+                                                  : g_strcmp0 (kind, "root") == 0;
+                    g_hash_table_insert (by_id, n->id, node);
+                }
+                g_free (id);
+                g_free (parent);
+                g_free (label);
+                g_free (info);
+                g_free (kind);
+            }
+            g_variant_unref (d);
+            g_variant_unref (item);
+        }
+    }
+    if (rows != NULL)
+        g_variant_unref (rows);
+    g_hash_table_destroy (by_id);
+    if (open != NULL)
+        g_hash_table_destroy (open);
+    if (title != NULL)
+    {
+        g_free (r->schema_title);
+        r->schema_title = title;
+    }
+    if (r->schema_tree != NULL)
+    {
+        edit_tree_set_model (r->schema_tree, r->schema_model);
+        if (r->schema_title != NULL)
+            edit_tree_set_title (r->schema_tree, r->schema_title);
+        edit_tree_rebuild (r->schema_tree);
+    }
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The window of the variables tells the script: what, the text and, to complete, the offset */
+static void
+rest_vars_emit (rest_t *r, const char *what, const char *text, gsize offset)
+{
+    GVariantDict dict;
+
+    g_variant_dict_init (&dict, NULL);
+    g_variant_dict_insert (&dict, "what", "s", what);
+    if (text != NULL)
+        g_variant_dict_insert (&dict, "text", "s", text);
+    g_variant_dict_insert (&dict, "offset", "x", (gint64) offset);
+    r->host->service_emit (r->host, REST_SERVICE, "event", g_variant_dict_end (&dict));
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_changed (rest_vars_t *vars, const char *text, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_changed", text, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_complete (rest_vars_t *vars, const char *text, gsize offset, gboolean asked, void *data)
+{
+    (void) vars;
+    // by a character typed, what stands in the way of typing on is not offered
+    rest_vars_emit ((rest_t *) data, asked ? "variables_asked" : "variables_complete", text,
+                    offset);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_ask_server (rest_vars_t *vars, const char *ask, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_ask", ask, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_run (rest_vars_t *vars, void *data)
+{
+    (void) vars;
+    rest_vars_emit ((rest_t *) data, "variables_run", NULL, 0);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static void
+rest_vars_destroyed (rest_vars_t *vars, void *data)
+{
+    rest_t *r = (rest_t *) data;
+
+    (void) vars;
+    r->vars = NULL;
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The window of the variables, made the first time in the row at the bottom; its title and text */
+static GVariant *
+rest_show_vars (rest_t *r, GVariant *args)
+{
+    mc_editor_host_t *host = r->host;
+    const char *operation = NULL, *text = NULL;
+    gboolean show = FALSE, front_too = FALSE;
+
+    rest_graphql_kinds (r);
+    (void) g_variant_lookup (args, "front", "b", &front_too);
+    (void) g_variant_lookup (args, "operation", "&s", &operation);
+    (void) g_variant_lookup (args, "text", "&s", &text);
+    (void) g_variant_lookup (args, "show", "b", &show);
+    // closed by the user, it does not come back with the next operation
+    if (r->vars == NULL && show && host->window_dock_bottom != NULL)
+    {
+        WRect area;
+        void *front = host->window_current != NULL ? host->window_current (host) : NULL;
+
+        host->window_area (host, &area);
+        area.lines = CLAMP (area.lines * 25 / 100, 5, 12);
+        r->vars = rest_vars_new (&area);
+        r->vars->changed = rest_vars_changed;
+        r->vars->complete = rest_vars_complete;
+        r->vars->ask = rest_vars_ask_server;
+        r->vars->run = rest_vars_run;
+        r->vars->destroyed = rest_vars_destroyed;
+        r->vars->data = r;
+        host->window_add (host, r->vars);
+        host->window_dock_bottom (host, r->vars, area.lines);
+        {
+            GPtrArray *first = g_ptr_array_new ();
+
+            // what is sent before what comes: the first of the tabs there
+            g_ptr_array_add (first, r->vars);
+            edit_dock_order (EDIT_DOCK_BOTTOM, first);
+            g_ptr_array_free (first, TRUE);
+            edit_dock_arrange (DIALOG (host->host_data));
+        }
+        // the file stays in front, with the focus
+        if (front != NULL)
+            host->window_show (host, front);
+    }
+    if (r->vars != NULL)
+    {
+        rest_vars_set (r->vars, operation, text != NULL ? text : "");
+        if (front_too)
+            host->window_show (host, r->vars);
+    }
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_vars_offers (rest_t *r, GVariant *args)
+{
+    GVariant *items = g_variant_lookup_value (args, "items", NULL);
+    GArray *offers = g_array_new (FALSE, TRUE, sizeof (rest_vars_offer_t));
+    guint i;
+
+    if (items != NULL && g_variant_is_container (items)
+        && !g_variant_is_of_type (items, G_VARIANT_TYPE_VARDICT))
+    {
+        GVariantIter iter;
+        GVariant *item;
+
+        g_variant_iter_init (&iter, items);
+        while ((item = g_variant_iter_next_value (&iter)) != NULL)
+        {
+            GVariant *d = rest_unbox (item);
+            rest_vars_offer_t o = { NULL, NULL, NULL, NULL };
+
+            if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
+            {
+                o.label = rest_dup_string (d, "label");
+                o.insert = rest_dup_string (d, "insert");
+                o.detail = rest_dup_string (d, "detail");
+                o.ask = rest_dup_string (d, "ask");
+            }
+            if (o.label != NULL)
+                g_array_append_val (offers, o);
+            else
+            {
+                g_free (o.insert);
+                g_free (o.detail);
+                g_free (o.ask);
+            }
+            g_variant_unref (d);
+            g_variant_unref (item);
+        }
+    }
+    if (items != NULL)
+        g_variant_unref (items);
+    if (r->vars != NULL)
+        rest_vars_offer (r->vars, (rest_vars_offer_t *) (void *) offers->data, offers->len);
+    for (i = 0; i < offers->len; i++)
+    {
+        rest_vars_offer_t *o = &g_array_index (offers, rest_vars_offer_t, i);
+
+        g_free (o->label);
+        g_free (o->insert);
+        g_free (o->detail);
+        g_free (o->ask);
+    }
+    g_array_free (offers, TRUE);
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+/* The window Schema, made the first time, under the collections in the column at the right */
+static void
+rest_show_schema (rest_t *r)
+{
+    mc_editor_host_t *host = r->host;
+
+    if (r->schema_tree == NULL && host->window_dock_right != NULL)
+    {
+        WRect area;
+
+        host->window_area (host, &area);
+        r->schema_tree = edit_tree_new (r->schema_title != NULL ? r->schema_title : _ ("Schema"),
+                                        &rest_schema_ops, r);
+        // where the cursor of the file is, seen from the file
+        r->schema_tree->show_unfocused_cursor = TRUE;
+        if (r->schema_model != NULL)
+        {
+            edit_tree_set_model (r->schema_tree, r->schema_model);
+            edit_tree_rebuild (r->schema_tree);
+        }
+        host->window_add (host, r->schema_tree);
+        host->window_dock_right (host, r->schema_tree,
+                                 CLAMP (area.cols * REST_TREE_SIZE / 100, 24, area.cols / 2));
+    }
+    if (r->schema_tree != NULL)
+        host->window_show (host, r->schema_tree);
 }
 
 /* --------------------------------------------------------------------------------------------- */
@@ -1062,6 +1945,8 @@ rest_set_tree (rest_t *r, GVariant *args)
         {
             GVariant *d = rest_unbox (item);
             char *id = NULL, *parent = NULL, *label = NULL, *method = NULL;
+            gboolean in_file = FALSE;
+            gboolean opened = FALSE;
 
             if (g_variant_is_of_type (d, G_VARIANT_TYPE_VARDICT))
             {
@@ -1069,6 +1954,8 @@ rest_set_tree (rest_t *r, GVariant *args)
                 parent = rest_dup_string (d, "parent");
                 label = rest_dup_string (d, "label");
                 method = rest_dup_string (d, "method");
+                (void) g_variant_lookup (d, "in_file", "b", &in_file);
+                (void) g_variant_lookup (d, "open", "b", &opened);
             }
             if (id != NULL && label != NULL)
             {
@@ -1076,14 +1963,16 @@ rest_set_tree (rest_t *r, GVariant *args)
                     parent != NULL && *parent != '\0' ? g_hash_table_lookup (by_id, parent) : NULL;
                 mctree_node_t *node = mctree_model_add_node (
                     r->model, p != NULL ? p : r->model->root,
-                    method != NULL && *method != '\0' ? MCTREE_NODE_SCALAR : MCTREE_NODE_OBJECT,
+                    (method != NULL && *method != '\0') || in_file ? MCTREE_NODE_SCALAR
+                                                                   : MCTREE_NODE_OBJECT,
                     label, NULL);
                 rest_node_t *n = g_new0 (rest_node_t, 1);
 
                 n->id = g_strdup (id);
                 n->method = method != NULL && *method != '\0' ? g_strdup (method) : NULL;
+                n->in_file = in_file;
                 mctree_node_set_data (node, n, rest_node_free);
-                node->expanded = open == NULL || g_hash_table_contains (open, id);
+                node->expanded = opened || open == NULL || g_hash_table_contains (open, id);
                 g_hash_table_insert (by_id, n->id, node);
             }
             g_free (id);
@@ -1119,6 +2008,60 @@ rest_set_tree (rest_t *r, GVariant *args)
 
 /* --------------------------------------------------------------------------------------------- */
 
+/* The lines of the operation of GraphQL of the cursor, marked in the gutter of its file */
+static void
+rest_gutter_on (void *data)
+{
+    rest_t *r = (rest_t *) data;
+
+    // the lines marked since stay
+    if (r->marked == NULL)
+        r->host->clear_markers (r->host, NULL, r->op_mark);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+static GVariant *
+rest_mark_lines (rest_t *r, GVariant *args)
+{
+    const char *path = NULL;
+    gint64 first = 0, last = 0;
+    long line;
+
+    if (r->op_mark < 0 || r->host->set_marker == NULL || r->host->clear_markers == NULL)
+        return rest_answer_empty ();
+    (void) g_variant_lookup (args, "path", "&s", &path);
+    (void) g_variant_lookup (args, "first", "x", &first);
+    (void) g_variant_lookup (args, "last", "x", &last);
+    if (r->marked != NULL)
+    {
+        r->host->clear_markers (r->host, r->marked, r->op_mark);
+        g_free (r->marked);
+        r->marked = NULL;
+    }
+    if (path == NULL)
+        return rest_answer_empty ();
+    if (first <= 0 || last < first)
+    {
+        // the first mark turns the gutter on and moves the text: at the opening of the file, with a
+        // mark gone at once, and not under the mouse of the user
+        if (!r->gutter && r->host->call_later != NULL)
+        {
+            r->host->set_marker (r->host, path, 1, r->op_mark, TRUE);
+            r->host->call_later (r->host, rest_gutter_on, r);
+        }
+        r->gutter = TRUE;
+        return rest_answer_empty ();
+    }
+    r->gutter = TRUE;
+    for (line = (long) first; line <= (long) last; line++)
+        r->host->set_marker (r->host, path, line, r->op_mark, TRUE);
+    r->marked = g_strdup (path);
+    return rest_answer_empty ();
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
 static GVariant *
 rest_call (void *data, const char *method, GVariant *args, GError **error)
 {
@@ -1126,7 +2069,77 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
 
     if (strcmp (method, "open") == 0)
     {
-        rest_open (r);
+        const char *dir = NULL;
+        gboolean with_request = TRUE;
+
+        if (args != NULL && g_variant_lookup (args, "dir", "&s", &dir))
+        {
+            g_free (r->dir);
+            // a file in a directory of that of bluerig -L: the collections are those of the whole
+            r->dir = g_strdup (rest_in_graphql_dir (r, dir) ? rest_graphql_dir (r) : dir);
+        }
+        if (args != NULL)
+            (void) g_variant_lookup (args, "request", "b", &with_request);
+        if (!with_request)
+            rest_graphql_kinds (r);
+        rest_open_windows (r, with_request);
+        {
+            GVariantDict dict;
+
+            g_variant_dict_init (&dict, NULL);
+            g_variant_dict_insert (&dict, "graphql", "b", rest_graphql_dir (r) != NULL);
+            return g_variant_dict_end (&dict);
+        }
+    }
+    if (args != NULL && strcmp (method, "mark_lines") == 0)
+        return rest_mark_lines (r, args);
+    if (args != NULL && strcmp (method, "set_schema") == 0)
+        return rest_set_schema (r, args);
+    if (args != NULL && strcmp (method, "variables") == 0)
+        return rest_show_vars (r, args);
+    if (strcmp (method, "variables_complete") == 0)
+    {
+        if (r->vars != NULL)
+            rest_vars_complete_now (r->vars);
+        return rest_answer_empty ();
+    }
+    if (args != NULL && strcmp (method, "variables_offer") == 0)
+        return rest_vars_offers (r, args);
+    if (args != NULL && strcmp (method, "schema_type") == 0)
+    {
+        const char *id = NULL;
+
+        if (g_variant_lookup (args, "id", "&s", &id))
+        {
+            gboolean jump = FALSE;
+
+            (void) g_variant_lookup (args, "jump", "b", &jump);
+            rest_schema_follow (r, id, jump);
+        }
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "schema_unmark") == 0)
+    {
+        rest_schema_unmark (r, NULL);
+        if (r->schema_tree != NULL)
+            widget_draw (WIDGET (r->schema_tree));
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "show_schema") == 0)
+    {
+        rest_show_schema (r);
+        return rest_answer_empty ();
+    }
+    if (args != NULL && strcmp (method, "select_row") == 0)
+    {
+        const char *id = NULL;
+
+        if (g_variant_lookup (args, "id", "&s", &id))
+        {
+            g_free (r->shown_id);
+            r->shown_id = g_strdup (id);
+            rest_tree_follow (r);
+        }
         return rest_answer_empty ();
     }
     if (args != NULL && strcmp (method, "busy") == 0)
@@ -1140,6 +2153,11 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
             rest_ticker_start (r);
         else
             rest_ticker_stop (r);
+        rest_redraw (r);
+        return rest_answer_empty ();
+    }
+    if (strcmp (method, "redraw") == 0)
+    {
         rest_redraw (r);
         return rest_answer_empty ();
     }
@@ -1200,11 +2218,18 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     {
         const char *path = NULL;
         gint64 line = 1;
+        gint64 column = 0;
 
-        if (g_variant_lookup (args, "path", "&s", &path) && r->host->show_location != NULL)
+        if (g_variant_lookup (args, "path", "&s", &path))
         {
             (void) g_variant_lookup (args, "line", "x", &line);
-            (void) r->host->show_location (r->host, path, (long) MAX (line, 1));
+            (void) g_variant_lookup (args, "column", "x", &column);
+            // a column, bytes into the line from 1, where the host can put the cursor on it
+            if (column > 0 && r->host->show_location_at != NULL)
+                (void) r->host->show_location_at (r->host, path, (long) MAX (line, 1),
+                                                  (long) column - 1, 0);
+            else if (r->host->show_location != NULL)
+                (void) r->host->show_location (r->host, path, (long) MAX (line, 1));
         }
         return rest_answer_empty ();
     }
@@ -1216,22 +2241,26 @@ rest_call (void *data, const char *method, GVariant *args, GError **error)
     {
         guint64 window = 0;
         gint64 number = 0;
+        gboolean events = FALSE;
+        rest_text_t *t;
 
+        (void) g_variant_lookup (args, "events", "b", &events);
+        t = events ? &r->events : &r->body;
         // as the viewer gives it, or a number of Lua
         if (!g_variant_lookup (args, "window", "t", &window)
             && g_variant_lookup (args, "window", "x", &number))
             window = (guint64) number;
-        r->body_window = (const void *) (gsize) window;
-        g_free (r->body_name);
-        g_free (r->body_text);
-        r->body_name = rest_dup_string (args, "name");
-        r->body_text = rest_dup_string (args, "text");
+        t->window = (const void *) (gsize) window;
+        g_free (t->name);
+        g_free (t->text);
+        t->name = rest_dup_string (args, "name");
+        t->text = rest_dup_string (args, "text");
         r->body_seq++;
         // a name of a file, not a path
-        if (r->body_name != NULL && strchr (r->body_name, '/') != NULL)
+        if (t->name != NULL && strchr (t->name, '/') != NULL)
         {
-            g_free (r->body_name);
-            r->body_name = NULL;
+            g_free (t->name);
+            t->name = NULL;
         }
         return rest_answer_empty ();
     }
@@ -1293,6 +2322,7 @@ rest_plugin_open (mc_editor_host_t *host, void *editor_dialog)
     r->host = host;
     r->edits = g_ptr_array_new_with_free_func (rest_edit_free);
     r->tick_pipe[0] = r->tick_pipe[1] = -1;
+    r->op_mark = host->marker_kind != NULL ? host->marker_kind (host, &rest_op_mark) : -1;
     if (!host->service_register (host, REST_SERVICE, rest_call, r, &error))
     {
         g_error_free (error);
@@ -1319,6 +2349,9 @@ rest_plugin_close (void *plugin_data)
     r->host->service_unregister (r->host, REST_SERVICE);
     if (r->model != NULL)
         mctree_model_free (r->model);
+    if (r->schema_model != NULL)
+        mctree_model_free (r->schema_model);
+    g_free (r->schema_title);
     if (r->pending != NULL)
         g_variant_unref (r->pending);
     g_ptr_array_free (r->edits, TRUE);
@@ -1326,9 +2359,13 @@ rest_plugin_close (void *plugin_data)
         (void) rmdir (r->tmp_dir);
     g_free (r->tmp_dir);
     g_free (r->tree_title);
-    g_free (r->body_name);
-    g_free (r->body_text);
+    g_free (r->body.name);
+    g_free (r->body.text);
+    g_free (r->events.name);
+    g_free (r->events.text);
     g_free (r->shown_id);
+    g_free (r->dir);
+    g_free (r->marked);
     g_free (r);
 }
 
@@ -1340,29 +2377,53 @@ rest_plugin_event (void *plugin_data, void *edit, int event_id, void *payload)
     (void) edit;
     if (event_id == MC_EP_EVENT_FILE_SAVED && payload != NULL)
         rest_edit_saved ((rest_t *) plugin_data, (const char *) payload);
-    return MC_EPR_OK;
+    // not taken: a definition or the uses of a name, offered to the plugins, are for the others
+    return MC_EPR_NOT_SUPPORTED;
 }
 
 /* --------------------------------------------------------------------------------------------- */
 
-/* F4 in the window of the body of the response: the body in the editor, to be read there */
+/* F4 in the window of the body of the response, or of the events: the text in the editor, to be
+   read there */
 static mc_ep_result_t
 rest_plugin_key (void *plugin_data, int key, void *edit)
 {
     rest_t *r = (rest_t *) plugin_data;
     const void *window = r->host->window_current (r->host);
+    const rest_text_t *t = window == r->events.window ? &r->events : &r->body;
 
     // F1 in a window of the client is its help: the editor takes F1 before the windows do
-    if (edit == NULL && key == KEY_F (1) && window != NULL
-        && (window == (void *) r->request || window == (void *) r->tree))
+    if (edit == NULL && key == KEY_F (1) && window != NULL)
     {
-        rest_help ();
+        if (window == (void *) r->schema_tree || window == (void *) r->vars
+            || window == r->events.window
+            || (window == (void *) r->tree && rest_tree_is_graphql (r))
+            || (window == r->body.window && r->request == NULL))
+        {
+            rest_graphql_help ();
+            return MC_EPR_OK;
+        }
+        if (window == (void *) r->request || window == (void *) r->tree || window == r->body.window)
+        {
+            rest_help ();
+            return MC_EPR_OK;
+        }
+    }
+    // F5 there closes the socket: the script does
+    if (edit == NULL && key == KEY_F (5) && window != NULL && window == r->events.window)
+    {
+        rest_emit (r, "disconnect", NULL, NULL);
         return MC_EPR_OK;
     }
-    if (edit != NULL || key != KEY_F (4) || r->body_window == NULL || r->body_name == NULL
-        || *r->body_name == '\0' || window != r->body_window)
+    if (edit == NULL && key == KEY_F (8) && window != NULL && window == r->events.window)
+    {
+        rest_emit (r, "clear_events", NULL, NULL);
+        return MC_EPR_OK;
+    }
+    if (edit != NULL || key != KEY_F (4) || t->window == NULL || t->name == NULL || *t->name == '\0'
+        || window != t->window)
         return MC_EPR_NOT_SUPPORTED;
-    rest_edit_open (r, -1, r->body_name, r->body_text);
+    rest_edit_open (r, -1, t->name, t->text);
     return MC_EPR_OK;
 }
 

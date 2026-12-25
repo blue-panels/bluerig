@@ -103,6 +103,7 @@ typedef struct
 {
     WEditWindow window;
     char *title;
+    char *footer;  // on the bottom of the frame; NULL for none
     tw_text_t text;
     long cur_line;  // the cursor: the line of the text, and the column in it
     long cur_col;
@@ -116,7 +117,7 @@ typedef struct
     long mark_col;
     void (*on_destroy) (void *data);
     void *on_destroy_data;
-    void (*on_activate) (void *data, long line);  // a double click on a line of a list
+    void (*on_activate) (void *data, long line);  // a double click or Enter on a line of a list
     void *on_activate_data;
     void (*on_cursor) (void *data, long line);  // the user moved the cursor of a list
     void *on_cursor_data;
@@ -412,7 +413,15 @@ text_window_draw_frame (WTextWindow *tw)
         tty_setcolor (color);
         tty_draw_hline (h->rect.y, h->rect.x, ' ', h->rect.cols);
         widget_gotoyx (h, 0, 0);
-        tty_print_string (str_term_trim (title, h->rect.cols - 7));
+        if (tw->footer != NULL)
+        {
+            char *both = g_strconcat (title, "  ", tw->footer, (char *) NULL);
+
+            tty_print_string (str_term_trim (both, h->rect.cols - 7));
+            g_free (both);
+        }
+        else
+            tty_print_string (str_term_trim (title, h->rect.cols - 7));
     }
     else
     {
@@ -428,6 +437,16 @@ text_window_draw_frame (WTextWindow *tw)
             tty_print_char (']');
         }
         text_window_set_bars (tw);
+        EDIT_WINDOW (tw)->hbar_from = 0;
+        if (tw->footer != NULL && cols > 0)
+        {
+            const int width = MIN (str_term_width1 (tw->footer), cols);
+
+            tty_setcolor (color);
+            widget_gotoyx (w, w->rect.lines - 1, 2);
+            tty_printf (" %s ", str_term_trim (tw->footer, width));
+            EDIT_WINDOW (tw)->hbar_from = width + 4;
+        }
         edit_window_draw_bars (EDIT_WINDOW (tw), color);
     }
 
@@ -928,6 +947,12 @@ text_window_key (WTextWindow *tw, int key)
         text_window_store (tw);
         return MSG_HANDLED;
     }
+    // Enter on a line of a list, nothing marked, chooses it, as a double click does
+    if (command == CK_Enter && tw->line_cursor && tw->on_activate != NULL)
+    {
+        tw->on_activate (tw->on_activate_data, tw->cur_line);
+        return MSG_HANDLED;
+    }
     if (move != CK_IgnoreKey)
     {
         // Shift and a move: marked from where the cursor was
@@ -1072,6 +1097,7 @@ text_window_callback (Widget *w, Widget *sender, widget_msg_t msg, int parm, voi
         if (tw->text.lines != NULL)
             g_array_free (tw->text.lines, TRUE);
         g_free (tw->title);
+        g_free (tw->footer);
         return group_default_callback (w, sender, msg, parm, data);
 
     default:
@@ -1235,6 +1261,19 @@ edit_text_window_set_title (WEditWindow *win, const char *title)
 
     g_free (tw->title);
     tw->title = g_strdup (title);
+    if (widget_get_state (WIDGET (tw), WST_VISIBLE))
+        text_window_draw_frame (tw);
+}
+
+/* --------------------------------------------------------------------------------------------- */
+
+void
+edit_text_window_set_footer (WEditWindow *win, const char *footer)
+{
+    WTextWindow *tw = TEXT_WINDOW (win);
+
+    g_free (tw->footer);
+    tw->footer = footer != NULL && *footer != '\0' ? g_strdup (footer) : NULL;
     if (widget_get_state (WIDGET (tw), WST_VISIBLE))
         text_window_draw_frame (tw);
 }

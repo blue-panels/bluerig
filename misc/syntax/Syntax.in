@@ -176,6 +176,9 @@ include js.syntax
 file ..\*\\.(?i:json)$ JSON\sFile
 include json.syntax
 
+file ..\*\\.(?i:graphqls?|gql)$ GraphQL\sFile
+include graphql.syntax
+
 file ..\*\\.(?i:ts)$ TypeScript\sProgram
 include ts.syntax
 
